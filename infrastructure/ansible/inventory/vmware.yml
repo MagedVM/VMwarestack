@@ -1,0 +1,69 @@
+# ╔══════════════════════════════════════════════════════════════════════════════╗
+# ║  vmware.yml — VMware dynamic inventory plugin                               ║
+# ║  Automatically discovers all VMs in vCenter and groups them by tags,        ║
+# ║  datacenter, cluster, and folder — no manual inventory maintenance.         ║
+# ╚══════════════════════════════════════════════════════════════════════════════╝
+---
+# Plugin name — tells Ansible to use the VMware inventory plugin
+plugin: community.vmware.vmware_vm_inventory
+
+# ─── vCenter Connection ──────────────────────────────────────────────────────
+# Credentials are read from environment variables (set by pipeline or .bashrc).
+# NEVER hardcode credentials here — this file is committed to Git!
+hostname: "{{ lookup('env', 'VCENTER_HOST') }}"   # CHANGE: env var name if different
+username: "{{ lookup('env', 'VCENTER_USER') }}"   # CHANGE: env var name if different
+password: "{{ lookup('env', 'VCENTER_PASS') }}"   # CHANGE: env var name if different
+
+# Skip SSL verification — set to true in production with proper certs.
+validate_certs: false                              # CHANGE: true in production
+
+# ─── What to Discover ────────────────────────────────────────────────────────
+# Include VMware tags so we can group hosts by tag values.
+with_tags: true
+
+# ─── Hostnames ───────────────────────────────────────────────────────────────
+# How to determine the "hostname" Ansible uses to connect to VMs.
+# Try guest hostname first, fall back to VM name, then IP.
+hostnames:
+  - config.name                                     # VM name in vCenter as hostname
+  - guest.ipAddress                                  # Fall back to IP if name doesn't resolve
+
+# ─── Properties to Fetch ─────────────────────────────────────────────────────
+# Limit what we pull from vCenter — speeds up inventory queries.
+properties:
+  - name                                             # VM name
+  - config.uuid                                      # Unique ID
+  - config.annotation                                # Notes/description field
+  - guest.hostName                                   # Guest OS hostname
+  - guest.ipAddress                                  # Guest OS IP (needs VMware Tools)
+  - runtime.powerState                               # poweredOn / poweredOff / suspended
+  - config.guestId                                   # OS type identifier
+
+# ─── Filters ─────────────────────────────────────────────────────────────────
+# Only include powered-on VMs — no point configuring offline machines.
+filters:
+  - runtime.powerState == "poweredOn"
+
+# ─── Grouping ────────────────────────────────────────────────────────────────
+# Automatically create Ansible groups based on VMware attributes.
+# This lets you target hosts like: hosts: tag_role_webserver
+keyed_groups:
+  # Group by vSphere tag "role" → groups: tag_role_webserver, tag_role_database
+  - key: tags.role | default('untagged')
+    prefix: tag_role
+    separator: "_"
+
+  # Group by vSphere tag "environment" → groups: tag_env_prod, tag_env_dev
+  - key: tags.environment | default('untagged')
+    prefix: tag_env
+    separator: "_"
+
+  # Group by datacenter → groups: dc_DC01
+  - key: datacenter
+    prefix: dc
+
+# ─── Host Variables ──────────────────────────────────────────────────────────
+# Set ansible variables on each host based on VMware properties.
+compose:
+  # Use the guest IP as the ansible connection address
+  ansible_host: guest.ipAddress

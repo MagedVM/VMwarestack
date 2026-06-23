@@ -1,0 +1,9 @@
+---
+# Dependencies run BEFORE this role's tasks
+dependencies:
+  # Firewall must open ports before nginx binds to them
+  - role: firewall
+    vars:
+      firewall_allowed_ports:
+        - "{{ nginx_port }}/tcp"             # HTTP port
+        - "{{ nginx_ssl_port }}/tcp"         # HTTPS port (even if SSL off — harmless)

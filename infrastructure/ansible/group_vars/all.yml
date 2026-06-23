@@ -1,0 +1,50 @@
+# ╔══════════════════════════════════════════════════════════════════════════════╗
+# ║  group_vars/all.yml — Variables applied to EVERY host in every group        ║
+# ║  These are the baseline settings shared by all servers.                     ║
+# ╚══════════════════════════════════════════════════════════════════════════════╝
+---
+
+# ─── SYSTEM ──────────────────────────────────────────────────────────────────
+timezone: "UTC"                                   # CHANGE: your timezone (e.g. "Europe/London")
+
+# Base packages installed on every server regardless of role.
+common_packages:
+  - curl                                           # HTTP client
+  - wget                                           # File downloader
+  - vim                                            # Text editor
+  - htop                                           # Process monitor
+  - unzip                                          # Archive tool
+  - jq                                             # JSON parser (useful for scripts)
+  - python3                                        # Required by Ansible itself
+  - python3-pip                                    # Python package manager
+  - open-vm-tools                                  # VMware Tools (harmless on Azure, needed on VMware)
+
+# ─── SSH HARDENING ───────────────────────────────────────────────────────────
+sshd_permit_root_login: "no"                       # Never allow root SSH login
+sshd_password_auth: "no"                           # Only SSH keys — no passwords
+sshd_max_auth_tries: 3                             # Lock out after 3 failed attempts
+
+# ─── NTP ─────────────────────────────────────────────────────────────────────
+ntp_servers:                                       # CHANGE: use your corporate NTP servers
+  - "0.pool.ntp.org"                               # Or internal: "ntp.corp.local"
+  - "1.pool.ntp.org"
+
+# ─── DNS ─────────────────────────────────────────────────────────────────────
+dns_search_domains:                                # CHANGE: your DNS search domains
+  - "corp.local"
+  - "internal.company.com"
+
+# ─── ANSIBLE USER ────────────────────────────────────────────────────────────
+# The service account that Ansible uses to connect.
+ansible_service_user: "ansible"                    # CHANGE: your Ansible user
+ansible_service_group: "ansible"
+
+# ─── AZURE ARC ───────────────────────────────────────────────────────────────
+# These are used by the arc_onboard role.
+# Values come from environment variables in the pipeline.
+arc_tenant_id: "{{ lookup('env', 'ARC_TENANT_ID') }}"           # CHANGE: env var name
+arc_subscription_id: "{{ lookup('env', 'ARC_SUBSCRIPTION_ID') }}" # CHANGE: env var name
+arc_sp_id: "{{ lookup('env', 'ARC_SP_ID') }}"                   # CHANGE: env var name
+arc_sp_secret: "{{ lookup('env', 'ARC_SP_SECRET') }}"           # CHANGE: env var name
+arc_resource_group: "rg-arc-machines"                             # CHANGE: your Arc RG
+arc_location: "westeurope"                                        # CHANGE: your Azure region

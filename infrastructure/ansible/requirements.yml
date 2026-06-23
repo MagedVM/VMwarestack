@@ -1,0 +1,32 @@
+# ╔══════════════════════════════════════════════════════════════════════════════╗
+# ║  requirements.yml — Ansible Galaxy collections to install                   ║
+# ║  Install: ansible-galaxy collection install -r requirements.yml             ║
+# ╚══════════════════════════════════════════════════════════════════════════════╝
+---
+collections:
+  # ── VMware collection ───────────────────────────────────────
+  # Modules: vmware_guest, vmware_vm_info, vmware_vm_inventory (dynamic inv)
+  # Requires: pip install pyVmomi
+  - name: community.vmware
+    version: ">=4.0.0"
+
+  # ── Azure collection ───────────────────────────────────────
+  # Modules: azure_rm (dynamic inv), azure_rm_virtualmachine, etc.
+  # Requires: pip install azure-mgmt-resource azure-identity azure-mgmt-compute
+  - name: azure.azcollection
+    version: ">=2.0.0"
+
+  # ── POSIX collection ───────────────────────────────────────
+  # Modules: sysctl, authorized_key, mount, selinux
+  # Essential Linux system administration modules.
+  - name: ansible.posix
+
+  # ── General collection ─────────────────────────────────────
+  # Modules: timezone, locale_gen, ufw, ini_file, json_query
+  # Grab-bag of useful modules for various tasks.
+  - name: community.general
+
+  # ── Crypto collection ──────────────────────────────────────
+  # Modules: x509_certificate, openssl_privatekey, openssl_csr
+  # For generating SSL certificates (self-signed in dev).
+  - name: community.crypto

@@ -1,0 +1,15 @@
+# ╔══════════════════════════════════════════════════════════════════════════════╗
+# ║  onboard_arc.yml — Register VMware VMs with Azure Arc                       ║
+# ║  Called by the pipeline AFTER Terraform creates VMs, BEFORE site.yml.       ║
+# ║  Usage: ansible-playbook onboard_arc.yml -i "192.168.10.50,192.168.10.51," ║
+# ║  Note: the trailing comma tells Ansible it's a list, not a filename.        ║
+# ╚══════════════════════════════════════════════════════════════════════════════╝
+---
+- name: Onboard VMware VMs to Azure Arc
+  hosts: all
+  become: true                                    # Needs root to install Arc agent
+  gather_facts: true                              # Need OS family to pick the right installer
+
+  roles:
+    - role: arc_onboard                           # The arc_onboard role handles the rest
+      tags: [arc, onboard]

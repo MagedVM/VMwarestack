@@ -1,0 +1,32 @@
+---
+# Apply all available updates (Debian/Ubuntu)
+- name: Apply updates (apt)
+  ansible.builtin.apt:
+    upgrade: "{{ 'safe' if not patching_security_only else 'safe' }}"
+    update_cache: true
+  when: ansible_os_family == "Debian"
+  register: apt_result
+
+# Apply all available updates (RHEL/CentOS)
+- name: Apply updates (dnf)
+  ansible.builtin.dnf:
+    name: "*"
+    state: latest
+    security: "{{ patching_security_only }}"
+  when: ansible_os_family == "RedHat"
+  register: dnf_result
+
+# Check if a reboot is required after patching
+- name: Check if reboot required
+  ansible.builtin.stat:
+    path: /var/run/reboot-required           # Debian/Ubuntu create this file
+  register: reboot_file
+
+# Reboot if needed and allowed by variable
+- name: Reboot if required
+  ansible.builtin.reboot:
+    reboot_timeout: 300                      # Wait up to 5 minutes for reboot
+    msg: "Ansible patching — rebooting"
+  when:
+    - patching_reboot_if_required | bool
+    - reboot_file.stat.exists | default(false)

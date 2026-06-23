@@ -1,0 +1,4 @@
+---
+common_update_cache: true
+common_set_timezone: true
+common_harden_ssh: true

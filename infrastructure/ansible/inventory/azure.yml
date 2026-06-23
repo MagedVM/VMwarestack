@@ -1,0 +1,52 @@
+# ╔══════════════════════════════════════════════════════════════════════════════╗
+# ║  azure.yml — Azure dynamic inventory plugin                                 ║
+# ║  Discovers all Azure VMs and groups them by tags and resource group.        ║
+# ║  Combined with vmware.yml, gives a unified view of all VMs.                ║
+# ╚══════════════════════════════════════════════════════════════════════════════╝
+---
+# Plugin name — tells Ansible to use the Azure RM inventory plugin
+plugin: azure.azcollection.azure_rm
+
+# ─── Authentication ──────────────────────────────────────────────────────────
+# Use environment variables for credentials (set by pipeline).
+# Expected env vars: AZURE_CLIENT_ID, AZURE_SECRET, AZURE_TENANT, AZURE_SUBSCRIPTION_ID
+auth_source: env
+
+# ─── Which Resource Groups to Scan ──────────────────────────────────────────
+# List the resource groups that contain VMs.
+# Limits API calls — don't scan your entire subscription.
+include_vm_resource_groups:
+  - "rg-prod-*"                                # CHANGE: your resource group name pattern
+  - "rg-dev-*"                                  # CHANGE: add all relevant patterns
+  # Supports wildcards (*) — "rg-prod-*" matches rg-prod-westeu, rg-prod-eastus, etc.
+
+# ─── Conditional Groups ─────────────────────────────────────────────────────
+# Create groups based on conditions (like dynamic when: clauses).
+conditional_groups:
+  # All running VMs go into the "azure_running" group
+  azure_running: powerstate == "running"
+
+# ─── Keyed Groups (tag-based) ──────────────────────────────────────────────
+# Same pattern as VMware inventory — group by Azure tags.
+# This is WHY consistent tagging matters across both platforms.
+keyed_groups:
+  # Group by Azure tag "role" → groups: role_webserver, role_database
+  - key: tags.role | default('untagged')
+    prefix: role
+    separator: "_"
+
+  # Group by Azure tag "environment" → groups: env_prod, env_dev
+  - key: tags.environment | default('untagged')
+    prefix: env
+    separator: "_"
+
+  # Group by Azure location → groups: location_westeurope, location_eastus
+  - key: location
+    prefix: location
+
+# ─── Host Variables ──────────────────────────────────────────────────────────
+# Set connection details for each discovered host.
+compose:
+  # Use the private IP as the connection address.
+  # For public IP access, change to: public_ipv4_addresses[0]
+  ansible_host: private_ipv4_addresses[0] | default(name)

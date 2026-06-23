@@ -1,0 +1,78 @@
+# ╔══════════════════════════════════════════════════════════════════════════════╗
+# ║  site.yml — Master playbook. This is the single entry point.                ║
+# ║  Runs all roles in the correct order against the correct host groups.       ║
+# ║  Usage: ansible-playbook site.yml -i inventory/ -e "env=prod"              ║
+# ╚══════════════════════════════════════════════════════════════════════════════╝
+---
+
+# ┌──────────────────────────────────────────────────────────────────────────────┐
+# │  PLAY 1: Base configuration for ALL servers (VMware + Azure)                 │
+# │  Runs the 'common' role on every reachable host.                             │
+# └──────────────────────────────────────────────────────────────────────────────┘
+- name: Base OS configuration for all hosts
+  hosts: all                                     # Target every host in inventory
+  become: true                                    # All tasks need sudo
+  gather_facts: true                              # Collect OS info (needed for conditionals)
+  # gather_facts detects: ansible_os_family, ansible_distribution, ansible_hostname, etc.
+
+  roles:
+    - role: common                                # Base hardening, NTP, users, packages
+      tags: [common, base]                        # Run only this: --tags common
+
+# ┌──────────────────────────────────────────────────────────────────────────────┐
+# │  PLAY 2: Firewall configuration for ALL servers                              │
+# └──────────────────────────────────────────────────────────────────────────────┘
+- name: Configure firewalls
+  hosts: all
+  become: true
+  gather_facts: false                             # Already gathered in Play 1
+
+  roles:
+    - role: firewall
+      tags: [firewall, security]
+
+# ┌──────────────────────────────────────────────────────────────────────────────┐
+# │  PLAY 3: Monitoring agent for ALL servers                                    │
+# │  Installs Azure Monitor agent — works on both Azure-native and Arc VMs.     │
+# └──────────────────────────────────────────────────────────────────────────────┘
+- name: Install monitoring agent
+  hosts: all
+  become: true
+  gather_facts: false
+
+  roles:
+    - role: monitoring
+      tags: [monitoring, observability]
+
+# ┌──────────────────────────────────────────────────────────────────────────────┐
+# │  PLAY 4: Web servers only                                                    │
+# │  Only runs on hosts tagged "role: webserver" in VMware/Azure.               │
+# │  Hosts not in this group are skipped entirely.                               │
+# └──────────────────────────────────────────────────────────────────────────────┘
+- name: Configure web servers
+  hosts: tag_role_webserver:role_webserver        # VMware tag group + Azure tag group
+  # The colon (:) means OR — hosts in EITHER group are included.
+  # VMware plugin creates tag_role_webserver, Azure plugin creates role_webserver.
+  become: true
+  gather_facts: false
+
+  roles:
+    - role: nginx_vhost
+      tags: [web, nginx]
+
+# ┌──────────────────────────────────────────────────────────────────────────────┐
+# │  PLAY 5: OS patching (can be run independently with --tags patch)            │
+# └──────────────────────────────────────────────────────────────────────────────┘
+- name: OS patching
+  hosts: all
+  become: true
+  gather_facts: true                              # Need OS family for apt vs dnf
+  serial: "25%"                                   # Patch 25% of hosts at a time (rolling)
+  # serial prevents patching ALL hosts simultaneously — avoids total outage.
+  # "25%" means: if you have 8 hosts, patch 2, wait, patch 2, wait, etc.
+
+  roles:
+    - role: patching
+      tags: [patch, maintenance]
+      # To run ONLY patching:
+      # ansible-playbook site.yml -i inventory/ --tags patch

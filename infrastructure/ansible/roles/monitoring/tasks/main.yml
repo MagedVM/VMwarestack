@@ -1,0 +1,22 @@
+---
+# Install Azure Monitor agent (AMA) for unified metrics/logs in Azure Monitor
+# This works on both native Azure VMs and Arc-enabled on-prem VMs
+- name: Download Azure Monitor agent
+  ansible.builtin.get_url:
+    url: https://github.com/microsoft/OMS-Agent-for-Linux/releases/latest/download/omsagent.x64.sh
+    dest: /tmp/omsagent.sh
+    mode: "0755"
+  when: monitoring_install_azure_monitor | bool
+
+- name: Install Azure Monitor agent
+  ansible.builtin.command: bash /tmp/omsagent.sh --install
+  args:
+    creates: /opt/microsoft/omsagent         # Idempotent — skip if exists
+  when: monitoring_install_azure_monitor | bool
+
+# You can also install node_exporter for Prometheus-based monitoring
+# Uncomment if you use Prometheus/Grafana instead of Azure Monitor:
+# - name: Install node_exporter
+#   ansible.builtin.package:
+#     name: prometheus-node-exporter
+#     state: present

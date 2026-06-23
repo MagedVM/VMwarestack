@@ -1,0 +1,12 @@
+---
+# All of these can be overridden when calling the role
+nginx_port: 80                               # CHANGE: or 8080 for non-standard
+nginx_server_name: "example.com"             # CHANGE: your domain
+nginx_root: "/var/www/html"                  # Document root
+nginx_user: "www-data"                       # CHANGE: nginx on RHEL
+nginx_ssl_enabled: false                     # Set true to enable HTTPS
+nginx_ssl_port: 443
+nginx_ssl_cert: "/etc/nginx/ssl/cert.pem"    # CHANGE: your cert path
+nginx_ssl_key: "/etc/nginx/ssl/key.pem"      # CHANGE: your key path
+nginx_worker_processes: "auto"               # auto = one per CPU core
+nginx_worker_connections: 1024

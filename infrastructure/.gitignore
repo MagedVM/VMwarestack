@@ -1,0 +1,33 @@
+# ─── Terraform ────────────────────────────────────────────────
+*.tfstate                    # Never commit state — it contains secrets and real IDs
+*.tfstate.backup             # Backup state files are equally sensitive
+*.tfplan                     # Plan files can contain sensitive values
+.terraform/                  # Provider plugins — downloaded on terraform init
+.terraform.lock.hcl          # Lock file — optional, some teams DO commit this
+crash.log                    # Terraform crash logs
+override.tf                  # Local override files
+override.tf.json             # Local override files (JSON format)
+terraform.tfvars             # NEVER commit — may contain passwords
+*.auto.tfvars                # Auto-loaded variable files — may contain secrets
+
+# ─── Ansible ──────────────────────────────────────────────────
+*.retry                      # Ansible retry files from failed runs
+ansible/inventory/*.cache    # Dynamic inventory cache files
+ansible/.vault_pass          # Vault password file — NEVER commit
+
+# ─── SSH Keys ─────────────────────────────────────────────────
+*.pem                        # SSH private keys
+*.key                        # SSL/TLS private keys
+id_rsa                       # Default SSH key name
+id_ed25519                   # Modern SSH key name
+
+# ─── OS / IDE ─────────────────────────────────────────────────
+.DS_Store                    # macOS folder metadata
+.vscode/                     # VS Code settings (personal preferences)
+*.swp                        # Vim swap files
+*.swo                        # Vim swap files
+__pycache__/                 # Python cache
+*.pyc                        # Python compiled files
+
+# ─── Azure DevOps ─────────────────────────────────────────────
+.azure/                      # Azure CLI config (contains tokens)

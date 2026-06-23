@@ -1,0 +1,76 @@
+---
+# Update apt cache on Debian/Ubuntu systems
+- name: Update apt cache
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+  when: ansible_os_family == "Debian" and common_update_cache | bool
+
+# Update dnf cache on RHEL/CentOS systems  
+- name: Update dnf cache
+  ansible.builtin.dnf:
+    update_cache: true
+  when: ansible_os_family == "RedHat" and common_update_cache | bool
+
+# Install all packages defined in group_vars/all.yml common_packages list
+- name: Install common packages
+  ansible.builtin.package:
+    name: "{{ common_packages }}"
+    state: present
+
+# Set system timezone from group_vars/all.yml
+- name: Set system timezone
+  community.general.timezone:
+    name: "{{ timezone }}"
+  when: common_set_timezone | bool
+
+# Install NTP client for clock synchronization (critical for logs, auth, certs)
+- name: Install chrony
+  ansible.builtin.package:
+    name: chrony
+    state: present
+
+# Deploy NTP config using Jinja2 template with servers from group_vars
+- name: Deploy chrony config
+  ansible.builtin.template:
+    src: chrony.conf.j2
+    dest: /etc/chrony/chrony.conf            # CHANGE: /etc/chrony.conf on RHEL
+    mode: "0644"
+  notify: Restart chrony
+
+# Ensure chrony starts on boot
+- name: Enable chrony
+  ansible.builtin.systemd:
+    name: chronyd                            # CHANGE: chrony on some distros
+    state: started
+    enabled: true
+
+# Create the Ansible service account on every host
+- name: Create Ansible service user
+  ansible.builtin.user:
+    name: "{{ ansible_service_user }}"
+    groups: sudo                             # CHANGE: wheel on RHEL/CentOS
+    shell: /bin/bash
+    state: present
+
+# Grant NOPASSWD sudo so Ansible become: true works without prompts
+- name: Configure passwordless sudo
+  ansible.builtin.copy:
+    content: "{{ ansible_service_user }} ALL=(ALL) NOPASSWD: ALL\n"
+    dest: "/etc/sudoers.d/{{ ansible_service_user }}"
+    mode: "0440"
+    validate: "visudo -cf %s"
+
+# Harden SSH: disable root login, disable passwords, limit auth tries
+- name: Harden SSH configuration
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+    validate: "sshd -t -f %s"
+  loop:
+    - { regexp: '^#?PermitRootLogin',        line: "PermitRootLogin {{ sshd_permit_root_login }}" }
+    - { regexp: '^#?PasswordAuthentication', line: "PasswordAuthentication {{ sshd_password_auth }}" }
+    - { regexp: '^#?MaxAuthTries',           line: "MaxAuthTries {{ sshd_max_auth_tries }}" }
+  notify: Restart sshd
+  when: common_harden_ssh | bool

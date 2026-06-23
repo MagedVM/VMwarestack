@@ -1,0 +1,12 @@
+---
+# Reload = re-read config, zero downtime (use for config changes)
+- name: Reload nginx
+  ansible.builtin.systemd:
+    name: nginx
+    state: reloaded
+
+# Restart = full stop+start (use for binary updates)
+- name: Restart nginx
+  ansible.builtin.systemd:
+    name: nginx
+    state: restarted

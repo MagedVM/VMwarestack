@@ -1,0 +1,38 @@
+---
+# Install UFW on Debian/Ubuntu
+- name: Install UFW (Debian)
+  ansible.builtin.apt:
+    name: ufw
+    state: present
+  when: ansible_os_family == "Debian"
+
+# Install firewalld on RHEL/CentOS
+- name: Install firewalld (RedHat)
+  ansible.builtin.dnf:
+    name: firewalld
+    state: present
+  when: ansible_os_family == "RedHat"
+
+# Enable UFW with default deny incoming
+- name: Set UFW default deny incoming
+  community.general.ufw:
+    default: deny
+    direction: incoming
+  when: ansible_os_family == "Debian"
+  notify: Reload UFW
+
+# Allow each port in the firewall_allowed_ports list
+- name: Allow specified ports (UFW)
+  community.general.ufw:
+    rule: allow
+    port: "{{ item.split('/')[0] }}"         # Extract port number
+    proto: "{{ item.split('/')[1] }}"        # Extract protocol (tcp/udp)
+  loop: "{{ firewall_allowed_ports }}"       # From defaults or overridden vars
+  when: ansible_os_family == "Debian"
+  notify: Reload UFW
+
+# Enable the firewall
+- name: Enable UFW
+  community.general.ufw:
+    state: enabled
+  when: ansible_os_family == "Debian"

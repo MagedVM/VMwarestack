@@ -1,0 +1,8 @@
+---
+# Default ports to allow through the firewall
+# Override per host group in group_vars or playbook vars
+firewall_allowed_ports:
+  - "22/tcp"                                 # SSH — always allow
+# CHANGE: add your application ports per role:
+# Web servers: "80/tcp", "443/tcp"
+# Database: "3306/tcp" (MySQL), "5432/tcp" (PostgreSQL)

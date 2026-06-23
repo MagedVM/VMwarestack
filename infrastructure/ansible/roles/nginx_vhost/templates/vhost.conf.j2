@@ -1,0 +1,22 @@
+# Managed by Ansible — do not edit manually
+# Role: nginx_vhost | Server: {{ nginx_server_name }}
+server {
+    listen      {{ nginx_port }};
+    server_name {{ nginx_server_name }};
+    root        {{ nginx_root }};
+    index       index.html;
+
+    access_log  /var/log/nginx/{{ nginx_server_name }}_access.log;
+    error_log   /var/log/nginx/{{ nginx_server_name }}_error.log;
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+
+{% if nginx_ssl_enabled %}
+    listen      {{ nginx_ssl_port }} ssl;
+    ssl_certificate     {{ nginx_ssl_cert }};
+    ssl_certificate_key {{ nginx_ssl_key }};
+    ssl_protocols TLSv1.2 TLSv1.3;
+{% endif %}
+}

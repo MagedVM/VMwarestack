@@ -1,0 +1,3 @@
+---
+patching_reboot_if_required: true            # Auto-reboot if kernel was updated
+patching_security_only: false                # true = only security patches

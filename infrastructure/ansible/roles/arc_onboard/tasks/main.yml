@@ -1,0 +1,40 @@
+---
+# Download the Azure Arc agent installer script
+- name: Download Arc agent installer
+  ansible.builtin.get_url:
+    url: "{{ arc_agent_url }}"               # From defaults
+    dest: /tmp/install_arc.sh
+    mode: "0755"
+
+# Install the agent — creates: /usr/bin/azcmagent
+# The creates: parameter makes this idempotent (skip if already installed)
+- name: Install Arc agent
+  ansible.builtin.command: bash /tmp/install_arc.sh
+  args:
+    creates: /usr/bin/azcmagent              # Skip if azcmagent already exists
+
+# Check if VM is already connected to Arc
+- name: Check Arc connection status
+  ansible.builtin.command: azcmagent show
+  register: arc_status                       # Save output for the when: clause below
+  changed_when: false                        # This is a read-only check
+  ignore_errors: true                        # OK if not yet connected
+
+# Connect to Azure Arc (only if not already connected)
+- name: Connect to Azure Arc
+  ansible.builtin.command: >
+    azcmagent connect
+    --resource-group "{{ arc_resource_group }}"
+    --tenant-id "{{ arc_tenant_id }}"
+    --location "{{ arc_location }}"
+    --subscription-id "{{ arc_subscription_id }}"
+    --service-principal-id "{{ arc_sp_id }}"
+    --service-principal-secret "{{ arc_sp_secret }}"
+  when: "'Connected' not in (arc_status.stdout | default(''))"
+  no_log: true                               # CRITICAL: hides SP secret from Ansible output
+
+# Clean up installer
+- name: Remove installer script
+  ansible.builtin.file:
+    path: /tmp/install_arc.sh
+    state: absent

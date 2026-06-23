@@ -1,0 +1,3 @@
+---
+# Azure Monitor agent — works on Azure VMs and Arc-enabled VMs
+monitoring_install_azure_monitor: true

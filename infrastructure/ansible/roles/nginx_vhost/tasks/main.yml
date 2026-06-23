@@ -1,0 +1,44 @@
+---
+# Install nginx web server
+- name: Install nginx
+  ansible.builtin.package:
+    name: nginx
+    state: present
+
+# Create the document root directory
+- name: Create web root
+  ansible.builtin.file:
+    path: "{{ nginx_root }}"
+    state: directory
+    owner: "{{ nginx_user }}"
+    mode: "0755"
+
+# Deploy virtual host config from Jinja2 template
+- name: Deploy vhost config
+  ansible.builtin.template:
+    src: vhost.conf.j2
+    dest: "/etc/nginx/sites-available/{{ nginx_server_name }}.conf"
+    mode: "0644"
+  notify: Reload nginx                      # Restart only if config changed
+
+# Enable the site by creating a symlink
+- name: Enable vhost
+  ansible.builtin.file:
+    src: "/etc/nginx/sites-available/{{ nginx_server_name }}.conf"
+    dest: "/etc/nginx/sites-enabled/{{ nginx_server_name }}.conf"
+    state: link
+  notify: Reload nginx
+
+# Copy a default index page from files/
+- name: Deploy default index page
+  ansible.builtin.copy:
+    src: index.html                          # From roles/nginx_vhost/files/
+    dest: "{{ nginx_root }}/index.html"
+    mode: "0644"
+
+# Ensure nginx is running and starts on boot
+- name: Start and enable nginx
+  ansible.builtin.systemd:
+    name: nginx
+    state: started
+    enabled: true

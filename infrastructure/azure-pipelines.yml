@@ -1,0 +1,306 @@
+# ╔══════════════════════════════════════════════════════════════════════════════╗
+# ║  AZURE DEVOPS PIPELINE — Hybrid Cloud Automation                           ║
+# ║  Stages: Validate → Plan → Apply (approval) → Arc Onboard → Configure     ║
+# ╚══════════════════════════════════════════════════════════════════════════════╝
+
+# ─── TRIGGER ──────────────────────────────────────────────────────────────────
+# This pipeline runs automatically when code is pushed to 'main' branch
+# AND the changes are in terraform/ or ansible/ directories.
+# Feature branches only run Validate + Plan (no apply).
+trigger:
+  branches:
+    include:
+      - main                             # Only auto-deploy from main branch
+  paths:
+    include:
+      - terraform/*                      # Only trigger if infra code changed
+      - ansible/*                        # Only trigger if config code changed
+
+# ─── PR TRIGGER ───────────────────────────────────────────────────────────────
+# When someone opens a Pull Request, run Validate + Plan only.
+# The plan output helps reviewers see what will change.
+pr:
+  branches:
+    include:
+      - main                             # PRs targeting main trigger this
+  paths:
+    include:
+      - terraform/*
+      - ansible/*
+
+# ─── VARIABLES ────────────────────────────────────────────────────────────────
+# Variable group "kv-secrets" is linked to Azure Key Vault in ADO UI.
+# Each secret in Key Vault becomes a pipeline variable automatically.
+# Go to: Pipelines → Library → Variable Groups → Link to Key Vault
+variables:
+  - group: kv-secrets                    # CHANGE: your variable group name (linked to Key Vault)
+  - name: TF_WORKSPACE                   # Which Terraform workspace (environment) to use
+    value: prod                           # CHANGE: dev | staging | prod
+  - name: TF_WORKING_DIR                 # Path to Terraform files
+    value: terraform
+  - name: ANSIBLE_WORKING_DIR            # Path to Ansible files
+    value: ansible
+
+# ─── AGENT POOL ───────────────────────────────────────────────────────────────
+# CRITICAL: Must be a self-hosted agent that can reach BOTH:
+#   1. vCenter on port 443 (on-prem network)
+#   2. Azure APIs over HTTPS (internet)
+# Microsoft-hosted agents CANNOT reach your vCenter.
+# Set up: Project Settings → Agent Pools → Add pool → Self-hosted
+pool:
+  name: self-hosted-infra                # CHANGE: your self-hosted pool name
+
+# ╔══════════════════════════════════════════════════════════════════════════════╗
+# ║  STAGES                                                                     ║
+# ╚══════════════════════════════════════════════════════════════════════════════╝
+stages:
+
+  # ┌──────────────────────────────────────────────────────────────────────────┐
+  # │  STAGE 1: VALIDATE — syntax checks, no infrastructure changes           │
+  # └──────────────────────────────────────────────────────────────────────────┘
+  - stage: Validate
+    displayName: "1 — Validate code"
+    jobs:
+      - job: ValidateAll
+        displayName: "Terraform validate + Ansible lint"
+        steps:
+          # Step 1: Checkout the repo code onto the agent
+          - checkout: self                # Pulls this repo onto the build agent
+
+          # Step 2: Initialize Terraform (downloads providers, configures backend)
+          - script: |
+              terraform init \
+                -backend-config="resource_group_name=rg-automation" \
+                -backend-config="storage_account_name=$(tf-state-storage-account)" \
+                -backend-config="container_name=tfstate" \
+                -backend-config="key=$(TF_WORKSPACE)/terraform.tfstate"
+            workingDirectory: $(TF_WORKING_DIR)
+            displayName: "Terraform init"
+            env:
+              # These 4 env vars are how the azurerm provider authenticates.
+              # They come from the Key Vault-linked variable group above.
+              ARM_CLIENT_ID: $(arm-client-id)             # CHANGE: secret name in your Key Vault
+              ARM_CLIENT_SECRET: $(arm-client-secret)     # CHANGE: secret name in your Key Vault
+              ARM_TENANT_ID: $(arm-tenant-id)             # CHANGE: secret name in your Key Vault
+              ARM_SUBSCRIPTION_ID: $(arm-subscription-id) # CHANGE: secret name in your Key Vault
+
+          # Step 3: Validate Terraform syntax (catches typos, missing variables)
+          - script: terraform validate
+            workingDirectory: $(TF_WORKING_DIR)
+            displayName: "Terraform validate"
+
+          # Step 4: Run Terraform format check (ensures consistent code style)
+          - script: terraform fmt -check -recursive
+            workingDirectory: $(TF_WORKING_DIR)
+            displayName: "Terraform fmt check"
+
+          # Step 5: Lint Ansible playbooks and roles (catches bad practices)
+          - script: ansible-lint .
+            workingDirectory: $(ANSIBLE_WORKING_DIR)
+            displayName: "Ansible lint"
+
+          # Step 6: Check Ansible syntax without running anything
+          - script: ansible-playbook site.yml --syntax-check
+            workingDirectory: $(ANSIBLE_WORKING_DIR)
+            displayName: "Ansible syntax check"
+
+  # ┌──────────────────────────────────────────────────────────────────────────┐
+  # │  STAGE 2: PLAN — shows what Terraform WILL change (dry run)              │
+  # └──────────────────────────────────────────────────────────────────────────┘
+  - stage: Plan
+    displayName: "2 — Terraform plan"
+    dependsOn: Validate                  # Only runs if Validate passed
+    jobs:
+      - job: TerraformPlan
+        displayName: "Generate execution plan"
+        steps:
+          - checkout: self
+
+          - script: |
+              terraform init \
+                -backend-config="resource_group_name=rg-automation" \
+                -backend-config="storage_account_name=$(tf-state-storage-account)" \
+                -backend-config="container_name=tfstate" \
+                -backend-config="key=$(TF_WORKSPACE)/terraform.tfstate"
+            workingDirectory: $(TF_WORKING_DIR)
+            displayName: "Terraform init"
+            env:
+              ARM_CLIENT_ID: $(arm-client-id)
+              ARM_CLIENT_SECRET: $(arm-client-secret)
+              ARM_TENANT_ID: $(arm-tenant-id)
+              ARM_SUBSCRIPTION_ID: $(arm-subscription-id)
+
+          # Select the correct workspace (dev/staging/prod)
+          # Each workspace has its own state file — isolated environments.
+          - script: terraform workspace select $(TF_WORKSPACE) || terraform workspace new $(TF_WORKSPACE)
+            workingDirectory: $(TF_WORKING_DIR)
+            displayName: "Select workspace: $(TF_WORKSPACE)"
+
+          # Generate the plan — this shows what will be created/modified/destroyed.
+          # -out=tfplan saves the plan so Apply uses EXACTLY this plan (no surprises).
+          # -var-file loads environment-specific values (VM counts, sizes, etc).
+          - script: |
+              terraform plan \
+                -var-file=environments/$(TF_WORKSPACE).tfvars \
+                -out=$(Build.ArtifactStagingDirectory)/tfplan \
+                -input=false
+            workingDirectory: $(TF_WORKING_DIR)
+            displayName: "Terraform plan"
+            env:
+              ARM_CLIENT_ID: $(arm-client-id)
+              ARM_CLIENT_SECRET: $(arm-client-secret)
+              ARM_TENANT_ID: $(arm-tenant-id)
+              ARM_SUBSCRIPTION_ID: $(arm-subscription-id)
+
+          # Publish the plan file as a pipeline artifact.
+          # The Apply stage downloads this exact plan — guaranteeing no drift
+          # between what was reviewed and what gets applied.
+          - publish: $(Build.ArtifactStagingDirectory)/tfplan
+            artifact: tfplan
+            displayName: "Publish plan artifact"
+
+  # ┌──────────────────────────────────────────────────────────────────────────┐
+  # │  STAGE 3: APPLY — execute the plan (creates/modifies real infra)         │
+  # │  ⚠️  For prod: requires manual approval in ADO Environment settings      │
+  # └──────────────────────────────────────────────────────────────────────────┘
+  - stage: Apply
+    displayName: "3 — Terraform apply"
+    dependsOn: Plan
+    # Only apply from main branch — PRs stop at Plan stage
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      # 'deployment' job type enables environment approvals.
+      # Configure approvals: Pipelines → Environments → prod → Approvals and checks
+      - deployment: TerraformApply
+        displayName: "Apply infrastructure changes"
+        environment: prod                # CHANGE: your ADO environment name
+        strategy:
+          runOnce:                        # Run once (not rolling/canary — infra is all-or-nothing)
+            deploy:
+              steps:
+                - checkout: self
+
+                - script: |
+                    terraform init \
+                      -backend-config="resource_group_name=rg-automation" \
+                      -backend-config="storage_account_name=$(tf-state-storage-account)" \
+                      -backend-config="container_name=tfstate" \
+                      -backend-config="key=$(TF_WORKSPACE)/terraform.tfstate"
+                  workingDirectory: $(TF_WORKING_DIR)
+                  displayName: "Terraform init"
+                  env:
+                    ARM_CLIENT_ID: $(arm-client-id)
+                    ARM_CLIENT_SECRET: $(arm-client-secret)
+                    ARM_TENANT_ID: $(arm-tenant-id)
+                    ARM_SUBSCRIPTION_ID: $(arm-subscription-id)
+
+                - script: terraform workspace select $(TF_WORKSPACE)
+                  workingDirectory: $(TF_WORKING_DIR)
+                  displayName: "Select workspace"
+
+                # Download the exact plan from Stage 2 — no re-planning
+                - download: current
+                  artifact: tfplan
+
+                # Apply the saved plan. -input=false prevents Terraform from
+                # asking for user input (which would hang in CI/CD).
+                - script: terraform apply -input=false $(Pipeline.Workspace)/tfplan/tfplan
+                  workingDirectory: $(TF_WORKING_DIR)
+                  displayName: "Terraform apply"
+                  env:
+                    ARM_CLIENT_ID: $(arm-client-id)
+                    ARM_CLIENT_SECRET: $(arm-client-secret)
+                    ARM_TENANT_ID: $(arm-tenant-id)
+                    ARM_SUBSCRIPTION_ID: $(arm-subscription-id)
+
+                # Export Terraform outputs as JSON — Ansible reads these
+                # to know the IPs of newly created VMs.
+                - script: |
+                    terraform output -json > $(Build.ArtifactStagingDirectory)/tf_outputs.json
+                  workingDirectory: $(TF_WORKING_DIR)
+                  displayName: "Export outputs for Ansible"
+
+                - publish: $(Build.ArtifactStagingDirectory)/tf_outputs.json
+                  artifact: tf_outputs
+                  displayName: "Publish TF outputs"
+
+  # ┌──────────────────────────────────────────────────────────────────────────┐
+  # │  STAGE 4: ARC ONBOARD — register new VMware VMs with Azure Arc          │
+  # └──────────────────────────────────────────────────────────────────────────┘
+  - stage: ArcOnboard
+    displayName: "4 — Azure Arc onboarding"
+    dependsOn: Apply
+    condition: succeeded()
+    jobs:
+      - job: OnboardToArc
+        displayName: "Install Arc agent on new VMs"
+        steps:
+          - checkout: self
+
+          # Download the TF outputs from previous stage
+          - download: current
+            artifact: tf_outputs
+
+          # Parse VM IPs from Terraform output and run Arc onboarding playbook
+          - script: |
+              # Extract VMware VM IPs from the JSON output
+              VMWARE_IPS=$(jq -r '.vmware_vm_ips.value // [] | join(",")' \
+                $(Pipeline.Workspace)/tf_outputs/tf_outputs.json)
+
+              # Only run if there are VMs to onboard
+              if [ -n "$VMWARE_IPS" ]; then
+                echo "Onboarding VMs: $VMWARE_IPS"
+                ansible-playbook onboard_arc.yml \
+                  -i "$VMWARE_IPS," \
+                  --private-key ~/.ssh/ansible_id_rsa \
+                  -e "arc_resource_group=rg-arc-machines" \
+                  -e "arc_location=westeurope"
+              else
+                echo "No VMware VMs to onboard — skipping"
+              fi
+            workingDirectory: $(ANSIBLE_WORKING_DIR)
+            displayName: "Run Arc onboarding playbook"
+            env:
+              # Arc Service Principal credentials for azcmagent connect
+              ARC_SP_ID: $(arc-sp-id)               # CHANGE: secret name in Key Vault
+              ARC_SP_SECRET: $(arc-sp-secret)        # CHANGE: secret name in Key Vault
+              ARC_TENANT_ID: $(arm-tenant-id)
+              ARC_SUBSCRIPTION_ID: $(arm-subscription-id)
+
+  # ┌──────────────────────────────────────────────────────────────────────────┐
+  # │  STAGE 5: CONFIGURE — Ansible configures all hosts (VMware + Azure)      │
+  # └──────────────────────────────────────────────────────────────────────────┘
+  - stage: Configure
+    displayName: "5 — Ansible configure"
+    dependsOn: ArcOnboard
+    condition: succeeded()
+    jobs:
+      - job: AnsibleConfigure
+        displayName: "Configure all hosts"
+        steps:
+          - checkout: self
+
+          # Install required Ansible collections (if not cached on agent)
+          - script: ansible-galaxy collection install -r requirements.yml --force
+            workingDirectory: $(ANSIBLE_WORKING_DIR)
+            displayName: "Install Ansible collections"
+
+          # Run the master playbook against ALL hosts using dynamic inventory.
+          # inventory/ contains both vmware.yml and azure.yml — Ansible merges them.
+          - script: |
+              ansible-playbook site.yml \
+                -i inventory/ \
+                --private-key ~/.ssh/ansible_id_rsa \
+                -e "env=$(TF_WORKSPACE)"
+            workingDirectory: $(ANSIBLE_WORKING_DIR)
+            displayName: "Run site.yml (all roles)"
+            env:
+              # VMware dynamic inventory needs these
+              VCENTER_HOST: $(vcenter-host)          # CHANGE: secret name in Key Vault
+              VCENTER_USER: $(vcenter-user)           # CHANGE: secret name in Key Vault
+              VCENTER_PASS: $(vcenter-password)       # CHANGE: secret name in Key Vault
+              # Azure dynamic inventory needs these
+              AZURE_SUBSCRIPTION_ID: $(arm-subscription-id)
+              AZURE_CLIENT_ID: $(arm-client-id)
+              AZURE_SECRET: $(arm-client-secret)
+              AZURE_TENANT: $(arm-tenant-id)
