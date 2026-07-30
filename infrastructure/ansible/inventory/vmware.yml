@@ -36,6 +36,7 @@ properties:
   - config.annotation                                # Notes/description field
   - guest.hostName                                   # Guest OS hostname
   - guest.ipAddress                                  # Guest OS IP (needs VMware Tools)
+  - guest.guestFamily                                # windowsGuest / linuxGuest
   - runtime.powerState                               # poweredOn / poweredOff / suspended
   - config.guestId                                   # OS type identifier
 
@@ -48,6 +49,11 @@ filters:
 # Automatically create Ansible groups based on VMware attributes.
 # This lets you target hosts like: hosts: tag_role_webserver
 keyed_groups:
+  # Group by OS family → groups: os_windowsGuest, os_linuxGuest
+  - key: guest.guestFamily | default('unknown')
+    prefix: os
+    separator: "_"
+
   # Group by vSphere tag "role" → groups: tag_role_webserver, tag_role_database
   - key: tags.role | default('untagged')
     prefix: tag_role
@@ -67,3 +73,11 @@ keyed_groups:
 compose:
   # Use the guest IP as the ansible connection address
   ansible_host: guest.ipAddress
+
+# ─── Groups ─────────────────────────────────────────────────────────────────
+# Create static-style groups from conditions.
+groups:
+  # All Windows VMs in a single group for targeting
+  windows: guest.guestFamily == "windowsGuest"
+  # All Linux VMs
+  linux: guest.guestFamily == "linuxGuest"

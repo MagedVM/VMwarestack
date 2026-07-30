@@ -1,0 +1,37 @@
+# ╔══════════════════════════════════════════════════════════════════════════════╗
+# ║  group_vars/windows.yml — Variables applied to all Windows hosts            ║
+# ║  Automatically applied to hosts in the "windows" group from vmware.yml.     ║
+# ╚══════════════════════════════════════════════════════════════════════════════╝
+---
+
+# ─── CONNECTION ──────────────────────────────────────────────────────────────
+# Windows hosts use WinRM, not SSH.
+ansible_connection: winrm
+
+# WinRM port — 5986 for HTTPS (recommended), 5985 for HTTP (lab only).
+ansible_port: 5986                                # CHANGE: 5985 if HTTPS not configured
+
+# WinRM transport — ntlm for domain/workgroup, kerberos for AD-joined hosts.
+ansible_winrm_transport: ntlm                     # CHANGE: kerberos if using AD auth
+
+# Skip certificate validation for self-signed WinRM certs.
+# Set to true in production with proper CA-signed certificates.
+ansible_winrm_server_cert_validation: ignore       # CHANGE: validate in production
+
+# ─── CREDENTIALS ─────────────────────────────────────────────────────────────
+# Windows admin account — read from environment variables (set by pipeline).
+# NEVER hardcode credentials — this file is committed to Git!
+ansible_user: "{{ lookup('env', 'WIN_ADMIN_USER') }}"     # CHANGE: env var name if different
+ansible_password: "{{ lookup('env', 'WIN_ADMIN_PASS') }}" # CHANGE: env var name if different
+
+# ─── PATCHING DEFAULTS ──────────────────────────────────────────────────────
+# These can be overridden per-play or with -e on the command line.
+win_patching_reboot_if_required: true              # Auto-reboot after updates if needed
+win_patching_reboot_timeout: 600                   # Wait up to 10 min for reboot (Windows is slow)
+win_patching_categories:                           # Which update categories to install
+  - CriticalUpdates
+  - SecurityUpdates
+  - UpdateRollups
+  - Updates
+# To do security-only patching, override with:
+#   -e "win_patching_categories=['CriticalUpdates','SecurityUpdates']"

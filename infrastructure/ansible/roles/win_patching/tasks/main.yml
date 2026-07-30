@@ -1,0 +1,79 @@
+---
+# ╔══════════════════════════════════════════════════════════════════════════════╗
+# ║  win_patching — Windows OS patching via Windows Update                      ║
+# ║  Uses ansible.windows.win_updates to search, download, and install patches. ║
+# ╚══════════════════════════════════════════════════════════════════════════════╝
+
+# ── Pre-flight: Verify WinRM connectivity ────────────────────────────────────
+- name: Verify WinRM connectivity
+  ansible.windows.win_ping:
+  register: winrm_check
+
+# ── Pre-flight: Check available disk space on C:\ ───────────────────────────
+- name: Check free disk space on C drive
+  ansible.windows.win_shell: |
+    $disk = Get-WmiObject Win32_LogicalDisk -Filter "DeviceID='C:'"
+    [math]::Round($disk.FreeSpace / 1GB, 2)
+  register: disk_space
+  changed_when: false
+
+- name: Fail if less than 5 GB free on C drive
+  ansible.builtin.fail:
+    msg: "Only {{ disk_space.stdout | trim }} GB free on C:\\ — need at least 5 GB for patching."
+  when: (disk_space.stdout | trim | float) < 5.0
+
+# ── Pre-flight: Ensure Windows Update service is running ─────────────────────
+- name: Ensure Windows Update service is running
+  ansible.windows.win_service:
+    name: wuauserv
+    start_mode: manual
+    state: started
+
+# ── Search for available updates (dry-run) ───────────────────────────────────
+- name: Search for available updates
+  ansible.windows.win_updates:
+    category_names: "{{ win_patching_categories }}"
+    reject_list: "{{ win_patching_reject_list }}"
+    state: searched
+    log_path: "{{ win_patching_log_path }}"
+  register: update_search
+
+- name: Display available updates
+  ansible.builtin.debug:
+    msg: "Found {{ update_search.found_update_count }} updates available."
+
+# ── Install updates ──────────────────────────────────────────────────────────
+- name: Install Windows updates
+  ansible.windows.win_updates:
+    category_names: "{{ win_patching_categories }}"
+    reject_list: "{{ win_patching_reject_list }}"
+    state: installed
+    log_path: "{{ win_patching_log_path }}"
+    reboot: "{{ win_patching_reboot_if_required }}"
+    reboot_timeout: "{{ win_patching_reboot_timeout }}"
+  register: update_result
+
+# ── Post-patch: Report results ───────────────────────────────────────────────
+- name: Display patching results
+  ansible.builtin.debug:
+    msg: >-
+      Installed {{ update_result.installed_update_count }} updates.
+      Reboot required: {{ update_result.reboot_required }}.
+      {{ 'Reboot was performed.' if update_result.reboot_required and win_patching_reboot_if_required else '' }}
+
+# ── Post-patch: Run second pass to catch chained updates ─────────────────────
+- name: Check for remaining updates (second pass)
+  ansible.windows.win_updates:
+    category_names: "{{ win_patching_categories }}"
+    reject_list: "{{ win_patching_reject_list }}"
+    state: installed
+    log_path: "{{ win_patching_log_path }}"
+    reboot: "{{ win_patching_reboot_if_required }}"
+    reboot_timeout: "{{ win_patching_reboot_timeout }}"
+  register: update_second_pass
+  when: update_result.installed_update_count | int > 0
+
+- name: Display second-pass results
+  ansible.builtin.debug:
+    msg: "Second pass installed {{ update_second_pass.installed_update_count | default(0) }} additional updates."
+  when: update_second_pass is not skipped

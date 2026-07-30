@@ -1,0 +1,81 @@
+---
+# ╔══════════════════════════════════════════════════════════════════════════════╗
+# ║  vmware_snapshot — Create / Remove VMware snapshots for rollback            ║
+# ║  Used before and after patching to enable quick rollback if updates fail.   ║
+# ║                                                                             ║
+# ║  Actions (controlled by snapshot_action variable):                          ║
+# ║    create  — Take a snapshot before patching (default)                      ║
+# ║    remove  — Delete the pre-patch snapshot after successful patching        ║
+# ║    revert  — Revert to the pre-patch snapshot (rollback)                    ║
+# ╚══════════════════════════════════════════════════════════════════════════════╝
+
+# ── CREATE: Take a pre-patching snapshot ─────────────────────────────────────
+- name: "Snapshot — Create pre-patch snapshot: {{ win_snapshot_name }}"
+  community.vmware.vmware_guest_snapshot:
+    hostname: "{{ lookup('env', 'VCENTER_HOST') }}"
+    username: "{{ lookup('env', 'VCENTER_USER') }}"
+    password: "{{ lookup('env', 'VCENTER_PASS') }}"
+    validate_certs: false
+    name: "{{ inventory_hostname }}"
+    state: present
+    snapshot_name: "{{ win_snapshot_name }}"
+    description: "{{ win_snapshot_description }}"
+    memory_dump: "{{ win_snapshot_memory }}"
+    quiesce: "{{ win_snapshot_quiesce }}"
+  delegate_to: localhost                           # API call runs from control node, not the VM
+  when: snapshot_action | default('create') == 'create'
+
+# ── REMOVE: Delete snapshot after successful patching ────────────────────────
+- name: "Snapshot — Remove pre-patch snapshot: {{ win_snapshot_name }}"
+  community.vmware.vmware_guest_snapshot:
+    hostname: "{{ lookup('env', 'VCENTER_HOST') }}"
+    username: "{{ lookup('env', 'VCENTER_USER') }}"
+    password: "{{ lookup('env', 'VCENTER_PASS') }}"
+    validate_certs: false
+    name: "{{ inventory_hostname }}"
+    state: absent
+    snapshot_name: "{{ win_snapshot_name }}"
+  delegate_to: localhost
+  when: snapshot_action | default('create') == 'remove'
+
+# ── REVERT: Roll back to the pre-patch snapshot ─────────────────────────────
+- name: "Snapshot — Revert to pre-patch snapshot: {{ win_snapshot_name }}"
+  community.vmware.vmware_guest_snapshot:
+    hostname: "{{ lookup('env', 'VCENTER_HOST') }}"
+    username: "{{ lookup('env', 'VCENTER_USER') }}"
+    password: "{{ lookup('env', 'VCENTER_PASS') }}"
+    validate_certs: false
+    name: "{{ inventory_hostname }}"
+    state: revert
+    snapshot_name: "{{ win_snapshot_name }}"
+  delegate_to: localhost
+  when: snapshot_action | default('create') == 'revert'
+
+# ── CLEANUP: Remove old snapshots (older than N days) ────────────────────────
+- name: "Snapshot — List existing snapshots"
+  community.vmware.vmware_guest_snapshot_info:
+    hostname: "{{ lookup('env', 'VCENTER_HOST') }}"
+    username: "{{ lookup('env', 'VCENTER_USER') }}"
+    password: "{{ lookup('env', 'VCENTER_PASS') }}"
+    validate_certs: false
+    datacenter: "{{ datacenter | default(omit) }}"
+    name: "{{ inventory_hostname }}"
+  delegate_to: localhost
+  register: snapshot_info
+  when: snapshot_action | default('create') == 'cleanup'
+
+- name: "Snapshot — Remove snapshots older than {{ win_snapshot_remove_older_than_days }} days"
+  community.vmware.vmware_guest_snapshot:
+    hostname: "{{ lookup('env', 'VCENTER_HOST') }}"
+    username: "{{ lookup('env', 'VCENTER_USER') }}"
+    password: "{{ lookup('env', 'VCENTER_PASS') }}"
+    validate_certs: false
+    name: "{{ inventory_hostname }}"
+    state: absent
+    snapshot_name: "{{ item.name }}"
+  delegate_to: localhost
+  loop: "{{ snapshot_info.guest_snapshots.snapshots | default([]) }}"
+  when:
+    - snapshot_action | default('create') == 'cleanup'
+    - item.name is match('pre-patch-.*')
+    - (ansible_date_time.date | to_datetime('%Y-%m-%d') - item.creation_time[:10] | to_datetime('%Y-%m-%d')).days > win_snapshot_remove_older_than_days

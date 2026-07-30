@@ -401,9 +401,16 @@ az account show
 # vCenter (from agent)
 curl -k https://vcenter.corp.local/sdk
 
-# Target VMs
+# Target Linux VMs
 ssh -i ~/.ssh/ansible_id_rsa ansible@<vm-ip>
+
+# Target Windows VMs (WinRM)
+curl -k https://<vm-ip>:5986/wsman
 ```
+
+## Windows Patching Issues
+
+For Windows-specific issues (WinRM connection, snapshot creation, rollback, update failures), see the dedicated [Windows Patching Guide — Troubleshooting](Windows-Patching-Guide.md#troubleshooting) section.
 
 ## Getting Help
 

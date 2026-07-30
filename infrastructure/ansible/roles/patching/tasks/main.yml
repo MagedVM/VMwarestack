@@ -1,4 +1,9 @@
 ---
+# Skip this role entirely on Windows hosts — use win_patching role instead.
+- name: Skip patching role on Windows
+  ansible.builtin.meta: end_host
+  when: ansible_os_family == "Windows"
+
 # Apply all available updates (Debian/Ubuntu)
 - name: Apply updates (apt)
   ansible.builtin.apt:

@@ -1,0 +1,11 @@
+---
+# Windows patching role defaults
+win_patching_reboot_if_required: true
+win_patching_reboot_timeout: 600
+win_patching_categories:
+  - CriticalUpdates
+  - SecurityUpdates
+  - UpdateRollups
+  - Updates
+win_patching_reject_list: []                       # KB IDs to skip, e.g. ['KB1234567']
+win_patching_log_path: C:\Windows\Temp\ansible_win_updates.log

@@ -61,10 +61,10 @@
       tags: [web, nginx]
 
 # ┌──────────────────────────────────────────────────────────────────────────────┐
-# │  PLAY 5: OS patching (can be run independently with --tags patch)            │
+# │  PLAY 5: Linux OS patching (can be run independently with --tags patch)      │
 # └──────────────────────────────────────────────────────────────────────────────┘
-- name: OS patching
-  hosts: all
+- name: Linux OS patching
+  hosts: all:!windows
   become: true
   gather_facts: true                              # Need OS family for apt vs dnf
   serial: "25%"                                   # Patch 25% of hosts at a time (rolling)
@@ -76,3 +76,24 @@
       tags: [patch, maintenance]
       # To run ONLY patching:
       # ansible-playbook site.yml -i inventory/ --tags patch
+
+# ┌──────────────────────────────────────────────────────────────────────────────┐
+# │  PLAY 6: Windows OS patching (can be run independently with --tags winpatch)│
+# │  Targets only Windows VMs discovered from vCenter.                           │
+# │  Can also be run standalone: ansible-playbook patch_windows.yml              │
+# └──────────────────────────────────────────────────────────────────────────────┘
+- name: Windows OS patching
+  hosts: windows
+  gather_facts: false
+  serial: "25%"
+
+  pre_tasks:
+    - name: Gather Windows facts
+      ansible.windows.setup:
+      tags: [always]
+
+  roles:
+    - role: win_patching
+      tags: [winpatch, patch, maintenance]
+      # To run ONLY Windows patching:
+      # ansible-playbook site.yml -i inventory/ --tags winpatch

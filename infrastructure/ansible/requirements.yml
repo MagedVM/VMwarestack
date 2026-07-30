@@ -26,6 +26,19 @@ collections:
   # Grab-bag of useful modules for various tasks.
   - name: community.general
 
+  # ── Windows collection ─────────────────────────────────────
+  # Modules: win_updates, win_reboot, win_service, win_feature, win_package
+  # Required for managing Windows hosts via WinRM.
+  # Requires: pip install pywinrm
+  - name: ansible.windows
+    version: ">=2.0.0"
+
+  # ── Community Windows collection ───────────────────────────
+  # Modules: win_firewall_rule, win_disk_facts, win_domain, win_scheduled_task
+  # Extended Windows management modules.
+  - name: community.windows
+    version: ">=2.0.0"
+
   # ── Crypto collection ──────────────────────────────────────
   # Modules: x509_certificate, openssl_privatekey, openssl_csr
   # For generating SSL certificates (self-signed in dev).

@@ -8,19 +8,23 @@ This guide covers the Ansible configuration for managing servers across Azure an
 ansible/
 ├── ansible.cfg              # Ansible configuration
 ├── site.yml                 # Master playbook (entry point)
+├── patch_windows.yml        # Standalone Windows patching playbook
 ├── onboard_arc.yml          # Azure Arc onboarding playbook
 ├── requirements.yml         # Galaxy collection dependencies
 ├── inventory/
 │   ├── azure.yml            # Azure dynamic inventory plugin
-│   └── vmware.yml           # VMware dynamic inventory plugin
+│   └── vmware.yml           # VMware dynamic inventory (creates windows/linux groups)
 ├── group_vars/
-│   └── all.yml              # Variables for all hosts
+│   ├── all.yml              # Variables for all hosts
+│   └── windows.yml          # WinRM connection + patching defaults for Windows
 └── roles/
     ├── common/              # Base OS configuration
     ├── firewall/            # Firewall rules
     ├── monitoring/          # Azure Monitor agent
     ├── nginx_vhost/         # Nginx web server
-    ├── patching/            # OS patching
+    ├── patching/            # Linux OS patching (apt/dnf)
+    ├── win_patching/        # Windows OS patching (win_updates)
+    ├── vmware_snapshot/     # VMware snapshot management (rollback)
     └── arc_onboard/         # Azure Arc installation
 ```
 
@@ -31,21 +35,14 @@ ansible/
 ```ini
 [defaults]
 inventory = inventory/
-roles_path = roles/
+private_key_file = ~/.ssh/ansible_id_rsa
+remote_user = ansible
 host_key_checking = False
+forks = 10
+collections_paths = ~/.ansible/collections
+roles_path = roles/
+stdout_callback = yaml
 retry_files_enabled = False
-gathering = smart
-fact_caching = jsonfile
-fact_caching_connection = /tmp/ansible_facts
-
-[privilege_escalation]
-become = True
-become_method = sudo
-become_user = root
-
-[ssh_connection]
-pipelining = True
-ssh_args = -o ControlMaster=auto -o ControlPersist=60s
 ```
 
 ### requirements.yml
@@ -53,11 +50,16 @@ ssh_args = -o ControlMaster=auto -o ControlPersist=60s
 ```yaml
 collections:
   - name: community.vmware
-    version: ">=3.0.0"
+    version: ">=4.0.0"
   - name: azure.azcollection
-    version: ">=1.15.0"
+    version: ">=2.0.0"
+  - name: ansible.posix
   - name: community.general
-    version: ">=6.0.0"
+  - name: ansible.windows
+    version: ">=2.0.0"
+  - name: community.windows
+    version: ">=2.0.0"
+  - name: community.crypto
 ```
 
 Install with:
@@ -91,18 +93,32 @@ Environment variables required:
 
 ```yaml
 plugin: community.vmware.vmware_vm_inventory
-strict: false
 hostname: "{{ lookup('env', 'VCENTER_HOST') }}"
 username: "{{ lookup('env', 'VCENTER_USER') }}"
 password: "{{ lookup('env', 'VCENTER_PASS') }}"
 validate_certs: false
-with_nested_properties: true
+with_tags: true
+properties:
+  - name
+  - guest.ipAddress
+  - guest.guestFamily                  # windowsGuest / linuxGuest
+  - runtime.powerState
+filters:
+  - runtime.powerState == "poweredOn"
+groups:
+  windows: guest.guestFamily == "windowsGuest"
+  linux: guest.guestFamily == "linuxGuest"
 keyed_groups:
-  - key: config.guestId
-    prefix: guest_
-  - key: tags
-    prefix: tag_
-hostvar_expressions:
+  - key: guest.guestFamily | default('unknown')
+    prefix: os
+    separator: "_"
+  - key: tags.role | default('untagged')
+    prefix: tag_role
+    separator: "_"
+  - key: tags.environment | default('untagged')
+    prefix: tag_env
+    separator: "_"
+compose:
   ansible_host: guest.ipAddress
 ```
 
@@ -146,14 +162,24 @@ The master playbook orchestrates all roles:
     - role: nginx_vhost
       tags: [web, nginx]
 
-# Play 5: Patching (rolling 25%)
-- name: OS patching
-  hosts: all
+# Play 5: Linux patching (excludes Windows)
+- name: Linux OS patching
+  hosts: all:!windows
   become: true
   serial: "25%"
   roles:
     - role: patching
       tags: [patch, maintenance]
+
+# Play 6: Windows patching
+- name: Windows OS patching
+  hosts: windows
+  serial: "25%"
+  pre_tasks:
+    - ansible.windows.setup:
+  roles:
+    - role: win_patching
+      tags: [winpatch, patch, maintenance]
 ```
 
 ### Running Playbooks
@@ -260,9 +286,10 @@ nginx_vhost_index: "index.html"
 
 ### patching
 
-Handles OS patching with rolling updates.
+Handles **Linux** OS patching with rolling updates. Automatically skips Windows hosts.
 
 **Tasks:**
+- Skip on Windows hosts (use `win_patching` instead)
 - Update package cache
 - Upgrade all packages (or security only)
 - Check if reboot required
@@ -279,6 +306,35 @@ patching_reboot_timeout: 600
 ```yaml
 serial: "25%"  # Patch 25% of hosts at a time
 ```
+
+### win_patching
+
+Handles **Windows** OS patching via Windows Update over WinRM. Targets VMs discovered from vCenter with `guest.guestFamily == "windowsGuest"`.
+
+**Tasks:**
+- Verify WinRM connectivity
+- Check disk space (≥ 5 GB on C:\)
+- Ensure Windows Update service is running
+- Search for available updates
+- Install updates with optional auto-reboot
+- Second pass for chained/dependent updates
+
+**Variables:**
+```yaml
+win_patching_reboot_if_required: true
+win_patching_reboot_timeout: 600
+win_patching_categories:
+  - CriticalUpdates
+  - SecurityUpdates
+  - UpdateRollups
+  - Updates
+win_patching_reject_list: []              # KB IDs to skip
+win_patching_log_path: C:\Windows\Temp\ansible_win_updates.log
+```
+
+**Standalone playbook:** `patch_windows.yml`
+
+See the full [Windows Patching Guide](Windows-Patching-Guide.md) for prerequisites, WinRM setup, and usage examples.
 
 ### arc_onboard
 
@@ -309,20 +365,30 @@ arc_sp_secret: "{{ lookup('env', 'ARC_SP_SECRET') }}"
 Variables applied to all hosts:
 
 ```yaml
-# Environment
-env: "{{ lookup('env', 'ENV') | default('dev') }}"
+# Timezone
+timezone: "UTC"
 
-# Common settings
-ansible_user: ansible
-ansible_become: true
+# Service account
+ansible_service_user: ansible
+
+# Base packages installed on every server
+common_packages:
+  - curl
+  - wget
+  - vim
+  - htop
+  - jq
+  - python3
+  - open-vm-tools
 
 # NTP
 ntp_servers:
   - 0.pool.ntp.org
   - 1.pool.ntp.org
 
-# Monitoring
-azure_monitor_workspace_id: "{{ lookup('env', 'MONITOR_WORKSPACE_ID') }}"
+# Azure Arc
+arc_resource_group: "rg-arc-machines"
+arc_location: "westeurope"
 ```
 
 ## Tags Reference
@@ -333,7 +399,13 @@ azure_monitor_workspace_id: "{{ lookup('env', 'MONITOR_WORKSPACE_ID') }}"
 | `firewall`, `security` | firewall | Firewall configuration |
 | `monitoring`, `observability` | monitoring | Azure Monitor |
 | `web`, `nginx` | nginx_vhost | Web server |
-| `patch`, `maintenance` | patching | OS updates |
+| `patch`, `maintenance` | patching, win_patching | OS updates (Linux + Windows) |
+| `winpatch` | win_patching | Windows patching only |
+| `snapshot`, `pre-patch` | vmware_snapshot | VMware snapshot create |
+| `validate`, `post-patch` | *(inline tasks)* | Post-patch health check |
+| `wave1` | win_patching | Dev/Test Windows VMs |
+| `wave2` | win_patching | Production Windows VMs |
+| `wave3` | win_patching | Untagged Windows VMs |
 | `arc` | arc_onboard | Azure Arc |
 
 ## Best Practices
@@ -347,6 +419,7 @@ azure_monitor_workspace_id: "{{ lookup('env', 'MONITOR_WORKSPACE_ID') }}"
 
 ## Next Steps
 
+- [Windows Patching Guide](Windows-Patching-Guide.md) - vCenter Windows VM discovery, snapshots, and patching pipeline
 - [Azure Arc Integration](Azure-Arc-Integration.md) - Detailed Arc setup
 - [Pipeline Reference](Pipeline-Reference.md) - Automated execution
 - [Troubleshooting](Troubleshooting.md) - Common issues

@@ -1,0 +1,8 @@
+---
+# VMware snapshot role defaults
+# Snapshot naming: "pre-patch-<date>" for easy identification
+win_snapshot_name: "pre-patch-{{ ansible_date_time.date | default(lookup('pipe', 'date +%Y-%m-%d')) }}"
+win_snapshot_description: "Automated pre-patching snapshot taken by Ansible"
+win_snapshot_memory: false                         # Don't snapshot RAM — faster, smaller
+win_snapshot_quiesce: true                         # Quiesce guest filesystem (requires VMware Tools)
+win_snapshot_remove_older_than_days: 7             # Auto-cleanup snapshots older than 7 days

@@ -10,6 +10,7 @@ Welcome to the documentation for the Hybrid Cloud Automation repository. This wi
 | [Terraform Guide](Terraform-Guide.md) | Infrastructure provisioning reference |
 | [Ansible Guide](Ansible-Guide.md) | Configuration management and roles |
 | [Azure Arc Integration](Azure-Arc-Integration.md) | Connecting on-prem VMs to Azure |
+| [Windows Patching Guide](Windows-Patching-Guide.md) | vCenter Windows VM discovery and OS patching |
 | [Pipeline Reference](Pipeline-Reference.md) | CI/CD pipeline stages and configuration |
 | [Troubleshooting](Troubleshooting.md) | Common issues and solutions |
 
