@@ -1,0 +1,28 @@
+---
+# ╔══════════════════════════════════════════════════════════════════════════════╗
+# ║  sccm_compliance role — defaults                                            ║
+# ║  Compares vCenter Windows inventory against SCCM-managed machines.          ║
+# ║  Identifies orphaned VMs that SCCM doesn't manage.                         ║
+# ╚══════════════════════════════════════════════════════════════════════════════╝
+
+# ─── SCCM Client Detection ──────────────────────────────────────────────────
+# Service name to check — if this service exists AND is running, SCCM manages the VM.
+sccm_client_service: CcmExec
+
+# ─── Reporting ────────────────────────────────────────────────────────────────
+# Where to write the compliance report on the Ansible control node.
+sccm_report_path: "/tmp/sccm_compliance_report.json"
+sccm_report_csv_path: "/tmp/sccm_compliance_report.csv"
+
+# ─── Categorization ─────────────────────────────────────────────────────────
+# VMs in these vSphere tags are considered "critical" — snapshot-worthy.
+critical_vm_tags:
+  - database
+  - domain_controller
+  - exchange
+  - sql
+
+# ─── Patch-eligible criteria ─────────────────────────────────────────────────
+# Only patch VMs that SCCM does NOT manage (orphaned VMs).
+# If false, patches ALL Windows VMs regardless of SCCM status.
+patch_only_unmanaged: true

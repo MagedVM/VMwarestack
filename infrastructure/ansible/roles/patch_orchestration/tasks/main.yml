@@ -1,0 +1,117 @@
+---
+# ╔══════════════════════════════════════════════════════════════════════════════╗
+# ║  patch_orchestration — Pre/post-patch tasks that SCCM doesn't handle        ║
+# ║                                                                             ║
+# ║  Actions (controlled by orchestration_phase variable):                      ║
+# ║    pre   — Drain services, health check, prepare for patching              ║
+# ║    post  — Validate services restarted, health check passes                ║
+# ╚══════════════════════════════════════════════════════════════════════════════╝
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  PRE-PATCH PHASE
+# ══════════════════════════════════════════════════════════════════════════════
+- name: "Pre-patch: Record service states before patching"
+  ansible.windows.win_service_info:
+  register: services_before
+  when: orchestration_phase == 'pre'
+
+- name: "Pre-patch: Stop services for graceful drain"
+  ansible.windows.win_service:
+    name: "{{ item }}"
+    state: stopped
+  loop: "{{ orchestration_services_to_drain }}"
+  when:
+    - orchestration_phase == 'pre'
+    - orchestration_services_to_drain | length > 0
+
+- name: "Pre-patch: Wait for connections to drain"
+  ansible.windows.win_wait_for:
+    timeout: 30
+  when:
+    - orchestration_phase == 'pre'
+    - orchestration_services_to_drain | length > 0
+
+- name: "Pre-patch: Verify application health (baseline)"
+  ansible.windows.win_uri:
+    url: "{{ orchestration_health_check_url }}"
+    method: GET
+    timeout: "{{ orchestration_health_check_timeout }}"
+    status_code: [200, 301, 302]
+  register: pre_health
+  when:
+    - orchestration_phase == 'pre'
+    - orchestration_health_check_url | length > 0
+  failed_when: false
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  POST-PATCH PHASE
+# ══════════════════════════════════════════════════════════════════════════════
+- name: "Post-patch: Wait for VM to stabilize"
+  ansible.windows.win_wait_for:
+    timeout: "{{ orchestration_post_patch_wait }}"
+  when: orchestration_phase == 'post'
+
+- name: "Post-patch: Verify WinRM is responding"
+  ansible.windows.win_ping:
+  register: post_ping
+  retries: 5
+  delay: 30
+  until: post_ping is succeeded
+  when: orchestration_phase == 'post'
+
+- name: "Post-patch: Restart drained services"
+  ansible.windows.win_service:
+    name: "{{ item }}"
+    state: started
+  loop: "{{ orchestration_services_to_drain }}"
+  when:
+    - orchestration_phase == 'post'
+    - orchestration_services_to_drain | length > 0
+
+- name: "Post-patch: Wait for services to initialize"
+  ansible.windows.win_wait_for:
+    timeout: 30
+  when:
+    - orchestration_phase == 'post'
+    - orchestration_services_to_drain | length > 0
+
+- name: "Post-patch: Verify application health"
+  ansible.windows.win_uri:
+    url: "{{ orchestration_health_check_url }}"
+    method: GET
+    timeout: "{{ orchestration_health_check_timeout }}"
+    status_code: [200, 301, 302]
+  register: post_health
+  retries: 3
+  delay: 20
+  until: post_health.status_code | default(0) in [200, 301, 302]
+  when:
+    - orchestration_phase == 'post'
+    - orchestration_health_check_url | length > 0
+
+- name: "Post-patch: Verify all critical Windows services are running"
+  ansible.windows.win_shell: |
+    $critical = @('W32Time', 'EventLog', 'Winmgmt', 'wuauserv')
+    $stopped = @()
+    foreach ($svc in $critical) {
+      $s = Get-Service -Name $svc -ErrorAction SilentlyContinue
+      if ($s -and $s.Status -ne 'Running' -and $s.StartType -ne 'Disabled') {
+        $stopped += $svc
+      }
+    }
+    if ($stopped.Count -gt 0) {
+      Write-Output "WARN: Services not running: $($stopped -join ', ')"
+      exit 1
+    }
+    Write-Output "OK: All critical services running"
+  register: svc_check
+  changed_when: false
+  failed_when: svc_check.rc != 0
+  when: orchestration_phase == 'post'
+
+- name: "Post-patch: Display validation summary"
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }} — POST-PATCH: {{ 'HEALTHY' if (post_health.status_code | default(200)) in [200,301,302] else 'CHECK FAILED' }}
+      | Services: {{ svc_check.stdout | default('OK') | trim }}
+  when: orchestration_phase == 'post'

@@ -1,0 +1,85 @@
+---
+# ╔══════════════════════════════════════════════════════════════════════════════╗
+# ║  sccm_compliance — Detect SCCM client status on Windows VMs                ║
+# ║  Categorizes each VM as: sccm_managed | sccm_unmanaged | sccm_broken       ║
+# ║                                                                             ║
+# ║  After this role runs, hosts are added to dynamic groups:                   ║
+# ║    - sccm_managed:    SCCM client installed + healthy                       ║
+# ║    - sccm_unmanaged:  No SCCM client — needs patching via Ansible          ║
+# ║    - sccm_broken:     SCCM client installed but not functioning             ║
+# ║    - critical_vms:    VMs tagged as critical (snapshot candidates)          ║
+# ╚══════════════════════════════════════════════════════════════════════════════╝
+
+# ── Check if SCCM client service (CcmExec) exists ────────────────────────────
+- name: Check SCCM client service status
+  ansible.windows.win_service_info:
+    name: "{{ sccm_client_service }}"
+  register: sccm_service
+  failed_when: false
+
+# ── Get SCCM client health details (if installed) ────────────────────────────
+- name: Get SCCM client version and last policy request
+  ansible.windows.win_shell: |
+    try {
+      $sms = New-Object -ComObject Microsoft.SMS.Client
+      $client = Get-WmiObject -Namespace "root\ccm" -Class SMS_Client -ErrorAction Stop
+      $lastHW = Get-WmiObject -Namespace "root\ccm\invagt" -Class InventoryActionStatus | 
+        Where-Object { $_.InventoryActionID -eq '{00000000-0000-0000-0000-000000000001}' } |
+        Select-Object -ExpandProperty LastCycleStartedDate -ErrorAction SilentlyContinue
+      [PSCustomObject]@{
+        ClientVersion = $client.ClientVersion
+        SiteCode = $sms.GetAssignedSite()
+        LastHardwareInventory = $lastHW
+        Status = "healthy"
+      } | ConvertTo-Json
+    } catch {
+      [PSCustomObject]@{
+        ClientVersion = "N/A"
+        SiteCode = "N/A"
+        LastHardwareInventory = "N/A"
+        Status = "broken"
+      } | ConvertTo-Json
+    }
+  register: sccm_details
+  changed_when: false
+  when: sccm_service.services | default([]) | length > 0
+
+# ── Classify VM: managed / unmanaged / broken ─────────────────────────────────
+- name: Set SCCM status fact
+  ansible.builtin.set_fact:
+    sccm_status: >-
+      {% if sccm_service.services | default([]) | length == 0 %}unmanaged
+      {% elif (sccm_details.stdout | default('{}') | from_json).Status == 'healthy' %}managed
+      {% else %}broken{% endif %}
+    sccm_client_version: "{{ (sccm_details.stdout | default('{}') | from_json).ClientVersion | default('N/A') }}"
+    sccm_site_code: "{{ (sccm_details.stdout | default('{}') | from_json).SiteCode | default('N/A') }}"
+
+# ── Add to dynamic groups based on SCCM status ──────────────────────────────
+- name: Add to sccm_managed group
+  ansible.builtin.group_by:
+    key: "sccm_managed"
+  when: sccm_status == 'managed'
+
+- name: Add to sccm_unmanaged group
+  ansible.builtin.group_by:
+    key: "sccm_unmanaged"
+  when: sccm_status == 'unmanaged'
+
+- name: Add to sccm_broken group
+  ansible.builtin.group_by:
+    key: "sccm_broken"
+  when: sccm_status == 'broken'
+
+# ── Identify critical VMs (snapshot-worthy) ──────────────────────────────────
+- name: Add to critical_vms group if tagged as critical
+  ansible.builtin.group_by:
+    key: "critical_vms"
+  when: >-
+    (group_names | select('match', 'tag_role_(' + critical_vm_tags | join('|') + ')')) | list | length > 0
+
+# ── Display classification result ────────────────────────────────────────────
+- name: Display SCCM status for this VM
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }} → SCCM: {{ sccm_status | upper }}
+      {% if sccm_status == 'managed' %}(v{{ sccm_client_version }}, site: {{ sccm_site_code }}){% endif %}

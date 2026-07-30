@@ -1,149 +1,164 @@
 # Windows Patching Guide
 
-This guide covers automated OS patching for Windows VMs discovered from vCenter. These VMs are **not managed by Terraform** — they are existing machines discovered dynamically via the VMware inventory plugin and patched over WinRM using a dedicated Azure DevOps pipeline.
+This guide covers automated OS patching for Windows VMs discovered from vCenter — specifically VMs **not managed by SCCM**. The solution complements SCCM rather than replacing it: SCCM handles the bulk of managed VMs, while this Ansible pipeline catches orphaned/unmanaged VMs and provides orchestration (snapshots, health checks, service draining) that SCCM cannot do.
+
+**Scale:** Designed for 1000+ VMs (forks: 50, serial: 10%).
+
+## How It Works with SCCM
+
+```
+┌──────────────────────────── vCenter (1000+ Windows VMs) ─────────────────────┐
+│                                                                               │
+│  ┌─────────────────────────────┐     ┌──────────────────────────────────┐     │
+│  │  SCCM-Managed (~900 VMs)   │     │  SCCM-Unmanaged (~100 VMs)      │     │
+│  │  • CcmExec service running  │     │  • No SCCM client installed      │     │
+│  │  • Patched by SCCM ADRs    │     │  • Orphaned / shadow IT / new    │     │
+│  │  • LEFT ALONE by Ansible   │     │  • PATCHED BY ANSIBLE            │     │
+│  └─────────────────────────────┘     └──────────────────────────────────┘     │
+│                                                                               │
+│  ┌─────────────────────────────┐                                              │
+│  │  SCCM-Broken (~10 VMs)     │                                              │
+│  │  • CcmExec exists but dead  │                                              │
+│  │  • Ansible attempts repair  │                                              │
+│  └─────────────────────────────┘                                              │
+└───────────────────────────────────────────────────────────────────────────────┘
+```
+
+**Decision logic per VM:**
+
+| SCCM Status | Ansible Action | Snapshot? |
+|-------------|---------------|-----------|
+| **Managed** (CcmExec healthy) | Skip — SCCM handles it | No |
+| **Unmanaged** (no CcmExec) | Patch via `win_updates` | Only if critical (DB, DC, Exchange) |
+| **Broken** (CcmExec dead) | Attempt client repair | No |
 
 ## Architecture Overview
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                        Azure DevOps Pipeline                                │
-│   Schedule: Sunday 02:00 AM   |   Manual: Patch / Rollback / Cleanup       │
+│   Schedule: Sunday 02:00 AM   |   Manual: Audit / Patch / Rollback         │
 │                                                                             │
-│   Stage 1: Discover  ──►  Stage 2: Snapshot  ──►  Stage 3: Wave 1 (Dev)    │
-│                                                       │                     │
-│                         Stage 7: Rollback ◄──    Stage 4: Wave 2 (Prod)    │
-│                         (revert snapshots)            │                     │
-│                                                  Stage 5: Wave 3 (Other)   │
-│                                                       │                     │
-│                         Stage 8: Cleanup         Stage 6: Validate          │
-│                         (remove snapshots)                                  │
-└──────────────────────────────────┬──────────────────────────────────────────┘
-                                   │
-         ┌─────────────────────────┼──────────────────────────┐
-         ▼                         ▼                          ▼
-┌──────────────┐      ┌──────────────────┐       ┌────────────────────┐
-│   vCenter    │      │  Self-Hosted     │       │  Azure Key Vault   │
-│  (inventory  │◄────►│  Build Agent     │◄─────►│  (credentials)     │
-│  + snapshots)│      │                  │       │                    │
-└──────┬───────┘      └────────┬─────────┘       └────────────────────┘
-       │                       │
-       │ discovers             │  WinRM (5986)
-       │                       │
-  ┌────▼────┐ ┌────────┐ ┌────▼───┐
-  │ Win VM  │ │ Win VM │ │ Win VM │
-  │ Wave 1  │ │ Wave 2 │ │ Wave 3 │
-  │ (dev)   │ │ (prod) │ │(other) │
-  └─────────┘ └────────┘ └────────┘
+│   Stage 1: Audit              Stage 2: Patch              Stage 3: Report   │
+│   ┌────────────────────┐      ┌────────────────────┐      ┌─────────────┐  │
+│   │ Discover 1000+ VMs │─────►│ Snapshot critical  │─────►│ Compliance  │  │
+│   │ Classify SCCM      │      │ Drain services     │      │ JSON report │  │
+│   │ managed/unmanaged  │      │ Patch unmanaged    │      │ as artifact │  │
+│   │                    │      │ Validate health    │      │             │  │
+│   └────────────────────┘      │ Repair broken SCCM │      └─────────────┘  │
+│                               └────────────────────┘                        │
+│                                                                             │
+│   Stage 4: Rollback (manual only)                                           │
+│   ┌────────────────────────────────┐                                        │
+│   │ Critical VMs → revert snapshot │                                        │
+│   │ Others → wusa /uninstall KB    │                                        │
+│   └────────────────────────────────┘                                        │
+└──────────────────────────────┬──────────────────────────────────────────────┘
+                               │
+         ┌─────────────────────┼──────────────────────────┐
+         ▼                     ▼                          ▼
+┌──────────────┐  ┌──────────────────┐       ┌────────────────────┐
+│   vCenter    │  │  Self-Hosted     │       │  Azure Key Vault   │
+│  (inventory  │◄►│  Build Agent     │◄─────►│  (credentials)     │
+│  + snapshots)│  │  (forks: 50)     │       │                    │
+└──────────────┘  └────────┬─────────┘       └────────────────────┘
+                           │ WinRM (5986)
+              ┌────────────┼────────────────┐
+              ▼            ▼                ▼
+        ┌──────────┐ ┌──────────┐    ┌──────────┐
+        │ Managed  │ │Unmanaged │    │  Broken  │
+        │ (SCCM)  │ │(PATCHED) │    │ (REPAIR) │
+        │ SKIP     │ │ serial:  │    │          │
+        │          │ │  10%     │    │          │
+        └──────────┘ └──────────┘    └──────────┘
 ```
 
-**Flow:**
-1. **Discover** — `vmware.yml` inventory plugin queries vCenter for all powered-on VMs
-2. **Group** — VMs with `guest.guestFamily == "windowsGuest"` are placed in the `windows` group
-3. **Snapshot** — VMware snapshot is taken on each VM (rollback point)
-4. **Wave 1** — Dev/Test VMs patched first (2 at a time)
-5. **Wave 2** — Production VMs patched next (1 at a time, with approval gate)
-6. **Wave 3** — Remaining untagged VMs patched last
-7. **Validate** — Health check confirms all VMs are reachable
-8. **Cleanup** — Snapshots removed after verification period (default: 7 days)
+**Playbook Phases:**
+1. **Audit** — Discover all Windows VMs, check SCCM client (`CcmExec`) status, classify into groups
+2. **Snapshot** — Take VMware snapshot on **critical unmanaged VMs only** (not all 1000)
+3. **Pre-patch** — Drain services, baseline health check
+4. **Patch** — Install Windows updates on **unmanaged VMs only** (10% at a time)
+5. **Post-patch** — Restart services, validate health, verify critical services running
+6. **Repair** — Attempt SCCM client repair on broken VMs
+7. **Report** — Generate JSON compliance report
 
 ## Expected Outage & Timeline
 
-### Per-VM Timing Breakdown
+### Per-VM Timing (Unmanaged VMs Only)
 
 | Phase | Duration | VM Status | Downtime? |
 |-------|----------|-----------|-----------|
-| Snapshot creation | 1–2 min | Running | **No** — online during snapshot |
-| Update download | 5–15 min | Running | **No** — background download |
-| Update install | 5–20 min | Running | **No** — installs while online |
+| SCCM audit | 1–2 min | Running | **No** |
+| Snapshot (critical only) | 1–2 min | Running | **No** |
+| Service drain | 1–2 min | Draining | **Graceful** (planned) |
+| Update download+install | 10–30 min | Running | **No** |
 | Reboot (if needed) | 3–10 min | Rebooting | **YES — actual downtime** |
-| Second-pass updates | 5–15 min | Running | **No** — online |
-| Post-patch validation | 1 min | Running | **No** |
+| Post-patch validation | 1–2 min | Running | **No** |
 
 ### Summary
 
 | Metric | Estimate |
 |--------|----------|
-| **Total time per VM** | 20–60 minutes |
+| **Total time per unmanaged VM** | 20–50 minutes |
 | **Actual downtime per VM** | **3–10 minutes** (reboot only) |
-| **Wave 1 (Dev/Test)** | 2 VMs concurrently |
-| **Wave 2 (Production)** | 1 VM at a time (serial) |
-| **Total pipeline duration** (10 Windows VMs) | ~2–4 hours |
+| **VMs patched per batch** | 10% of unmanaged VMs |
+| **SCCM-managed VMs** | **Zero downtime** (not touched) |
+| **Total pipeline duration** (100 unmanaged VMs) | ~2–3 hours |
 
-> **Note:** Not all updates require a reboot. Security-only patches (`CriticalUpdates` + `SecurityUpdates`) often do not require a reboot, reducing downtime to **zero** in many cases.
+> **Key difference from patching all 1000 VMs:** Only ~100 unmanaged VMs are patched. The other ~900 managed VMs experience zero impact — SCCM handles them on its own schedule.
 
 ### Why Not All VMs at the Same Time?
 
-The pipeline uses **rolling waves** to ensure:
-- **No total outage** — at most 1–2 VMs are rebooting at any time
-- **Early failure detection** — if a patch breaks Wave 1 (dev), Wave 2 (prod) never starts
-- **Approval gates** — production patching requires manual approval in Azure DevOps
-- **Blast radius control** — `max_fail_percentage: 0` on production stops the pipeline immediately if any VM fails
+- **10% serial batching** — at ~100 unmanaged VMs, that's ~10 VMs per batch
+- **max_fail_percentage: 5%** — pipeline stops if more than 5% of VMs fail
+- **Snapshots only on critical VMs** — avoids datastore pressure from 1000 snapshots
 
 ## Snapshots & Rollback
 
-### How Snapshots Work
+### Snapshot Strategy (Critical VMs Only)
 
-Before any patching begins, a VMware snapshot is taken on **every** target Windows VM via the vCenter API. This captures the VM's disk state as a rollback point.
+Unlike the previous approach of snapshotting all VMs, this solution **only snapshots critical unmanaged VMs** (databases, domain controllers, Exchange servers) to avoid datastore pressure at scale.
+
+VMs are considered "critical" if they have one of these vSphere `role` tags:
+- `database`
+- `domain_controller`
+- `exchange`
+- `sql`
 
 ```
-Timeline:
-  ┌──────────┐    ┌───────────┐    ┌──────────────┐    ┌────────────┐
-  │ Snapshot  │───►│ Install   │───►│ Reboot       │───►│ Validate   │
-  │ Created   │    │ Updates   │    │ (3-10 min)   │    │ Healthy?   │
-  │ (rollback │    │ (online)  │    │              │    │            │
-  │  point)   │    │           │    │              │    │ YES → Done │
-  └──────────┘    └───────────┘    └──────────────┘    │ NO → ⚠     │
-       ▲                                                └─────┬──────┘
-       │                                                      │
-       └──────────────── Rollback (revert snapshot) ──────────┘
+1000+ Windows VMs
+├── ~900 SCCM-managed → NO snapshot (SCCM handles rollback)
+├── ~90  Unmanaged, non-critical → NO snapshot (KB uninstall for rollback)
+└── ~10  Unmanaged, critical → SNAPSHOT (VMware snapshot for instant rollback)
 ```
 
-### Snapshot Details
+### Rollback Options
 
-| Setting | Value | Notes |
-|---------|-------|-------|
-| Snapshot name | `pre-patch-YYYY-MM-DD` | Auto-generated with date |
-| Memory dump | `false` | Disk only — faster, smaller |
-| Quiesce filesystem | `true` | Consistent disk state (needs VMware Tools) |
-| Retention | 7 days | Auto-cleanup after 7 days |
+| VM Type | Rollback Method | Speed | Impact |
+|---------|----------------|-------|--------|
+| Critical unmanaged | VMware snapshot revert | Instant (~2 min) | Full disk revert |
+| Non-critical unmanaged | `wusa /uninstall /kb:XXXXX` | 5–10 min per KB | Surgical, keeps other changes |
+| SCCM-managed | SCCM's own uninstall | Via SCCM console | Not our concern |
 
 ### Rollback Procedure
 
-If patching causes issues on any VM, **revert to the pre-patch snapshot** to instantly restore the VM to its pre-patch state:
+**Via Pipeline (recommended):**
+1. Pipelines → `azure-pipelines-windows-patching` → **Run pipeline**
+2. Set **Mode** = `rollback`
+3. Set **KBs to uninstall** = `KB5001234,KB5005678` (for non-critical VMs)
+4. Optionally set **Limit hosts** to target specific VMs
+5. Approve when prompted
 
-**Option A — Via Azure DevOps Pipeline (recommended):**
-1. Go to **Pipelines** → **azure-pipelines-windows-patching** → **Run pipeline**
-2. Set **Patching Action** = `rollback`
-3. Optionally set **Limit to specific hosts** = `WIN-DB-01` (or leave empty for all)
-4. Click **Run** → Approve when prompted
-5. The pipeline reverts all targeted VMs to their `pre-patch-*` snapshot
-
-**Option B — Via CLI (emergency):**
+**Via CLI:**
 ```bash
-# Rollback ALL Windows VMs
+# Rollback critical VMs (snapshot revert) + non-critical (KB uninstall)
 ansible-playbook patch_windows.yml -i inventory/ \
-  -e "snapshot_action=revert"
+  -e "patching_mode=rollback" \
+  -e "rollback_kb_list=['KB5001234','KB5005678']"
 
-# Rollback a specific VM only
+# Rollback a specific critical VM only
 ansible-playbook patch_windows.yml -i inventory/ \
-  -e "snapshot_action=revert" --limit "WIN-DB-01"
-```
-
-**Option C — Via vCenter UI:**
-1. Open vCenter → Find the VM → **Snapshots** → **Manage Snapshots**
-2. Select the `pre-patch-YYYY-MM-DD` snapshot
-3. Click **Revert to**
-
-### Snapshot Cleanup
-
-Snapshots consume datastore space and degrade VM performance. Remove them after confirming VMs are stable:
-
-```bash
-# Remove snapshots older than 7 days
-ansible-playbook patch_windows.yml -i inventory/ \
-  -e "snapshot_action=cleanup"
-
-# Or via pipeline: Run with patchingAction = "cleanup"
+  -e "patching_mode=rollback" --limit "WIN-SQL-01"
 ```
 
 ## Prerequisites
@@ -200,20 +215,27 @@ These must be set on the Ansible control node (or in the CI/CD pipeline):
 
 ```
 infrastructure/
-├── azure-pipelines-windows-patching.yml   # Dedicated patching pipeline (scheduled)
+├── azure-pipelines-windows-patching.yml   # Dedicated pipeline (SCCM gap + orchestration)
 └── ansible/
-    ├── patch_windows.yml                  # Windows patching playbook (waves + snapshots)
+    ├── patch_windows.yml                  # Master playbook (8 phases)
+    ├── ansible.cfg                        # forks=50 for 1000+ scale
     ├── inventory/
     │   └── vmware.yml                     # Dynamic inventory — creates "windows" group
     ├── group_vars/
     │   ├── all.yml                        # Shared variables (all hosts)
     │   └── windows.yml                    # WinRM connection + patching defaults
     └── roles/
+        ├── sccm_compliance/               # NEW: Detect SCCM client, classify VMs
+        │   ├── defaults/main.yml          # Critical VM tags, report paths
+        │   └── tasks/main.yml             # Check CcmExec, group_by status
+        ├── patch_orchestration/           # NEW: Pre/post-patch tasks (drain, validate)
+        │   ├── defaults/main.yml          # Health check URLs, services to drain
+        │   └── tasks/main.yml             # Stop services → patch → restart → validate
         ├── win_patching/                  # Windows Update installation
-        │   ├── defaults/main.yml          # Default variables
-        │   └── tasks/main.yml             # Patching task workflow
-        └── vmware_snapshot/               # VMware snapshot management (rollback)
-            ├── defaults/main.yml          # Snapshot naming + retention settings
+        │   ├── defaults/main.yml          # Update categories, timeouts
+        │   └── tasks/main.yml             # win_updates with second pass
+        └── vmware_snapshot/               # VMware snapshot (critical VMs only)
+            ├── defaults/main.yml          # Naming, retention
             └── tasks/main.yml             # Create / remove / revert / cleanup
 ```
 
@@ -360,10 +382,9 @@ The patching pipeline is defined in `azure-pipelines-windows-patching.yml` — a
    - Choose "Existing Azure Pipelines YAML file"
    - Path: `/infrastructure/azure-pipelines-windows-patching.yml`
 
-2. **Create environments with approval gates:**
+2. **Create environment with approval gate:**
    - Pipelines → Environments → New environment: `windows-patching`
-   - Pipelines → Environments → New environment: `windows-patching-prod`
-   - On `windows-patching-prod` → Approvals and checks → Add approvers
+   - Add Approvals and checks → Add approvers
 
 3. **Link Key Vault variable group:**
    - Pipelines → Library → Variable Groups → `kv-secrets`
@@ -380,67 +401,62 @@ schedules:
     branches:
       include:
         - main
-    always: true                         # Run even if no code changes
+    always: true
 ```
-
-To change the schedule, edit the `cron` expression in `azure-pipelines-windows-patching.yml`.
 
 ### Pipeline Stages
 
 ```
-┌────────────┐   ┌────────────┐   ┌──────────┐   ┌──────────┐   ┌──────────┐   ┌──────────┐
-│ 1.Discover │──►│ 2.Snapshot │──►│ 3.Wave 1 │──►│ 4.Wave 2 │──►│ 5.Wave 3 │──►│6.Validate│
-│            │   │ (approval) │   │ Dev/Test │   │   Prod   │   │ Untagged │   │          │
-│ List VMs   │   │ Pre-patch  │   │ serial:2 │   │ serial:1 │   │ serial:2 │   │ Health   │
-│ from vCtr  │   │ snapshots  │   │          │   │(approval)│   │          │   │ check    │
-└────────────┘   └────────────┘   └──────────┘   └──────────┘   └──────────┘   └──────────┘
+┌─────────────────┐   ┌─────────────────────────┐   ┌──────────────┐
+│ 1. Audit        │──►│ 2. Patch (approval)      │──►│ 3. Report    │
+│                 │   │                           │   │              │
+│ Discover VMs    │   │ Snapshot critical VMs     │   │ Publish JSON │
+│ Check CcmExec   │   │ Drain services           │   │ artifact     │
+│ Classify groups │   │ Patch unmanaged (10%)     │   │              │
+│                 │   │ Validate + restart        │   │              │
+│                 │   │ Repair broken SCCM        │   │              │
+└─────────────────┘   └─────────────────────────┘   └──────────────┘
 
-Standalone stages (manual trigger only):
-┌──────────────────┐   ┌──────────────────┐
-│  7. ROLLBACK     │   │  8. CLEANUP      │
-│  Revert to       │   │  Remove old      │
-│  snapshots       │   │  snapshots       │
-└──────────────────┘   └──────────────────┘
+Standalone (manual only):
+┌──────────────────────────────────────────┐
+│  4. ROLLBACK                              │
+│  Critical → revert snapshot              │
+│  Others → wusa /uninstall specified KBs  │
+└──────────────────────────────────────────┘
 ```
 
 ### Manual Pipeline Parameters
 
-When running the pipeline manually, you can configure:
-
 | Parameter | Options | Default | Description |
 |-----------|---------|---------|-------------|
-| **Patching Action** | `patch`, `rollback`, `cleanup`, `dryrun` | `patch` | What to do |
-| **Target Wave** | `all`, `wave1`, `wave2`, `wave3` | `all` | Which VMs to target |
+| **Mode** | `audit`, `patch`, `rollback` | `patch` | What to do |
 | **Patch Categories** | Full or Security-only | Full | Update categories |
 | **Allow reboot** | Yes / No | Yes | Reboot after install |
 | **Limit hosts** | Comma-separated hostnames | *(empty = all)* | Target specific VMs |
+| **KBs to uninstall** | Comma-separated KB IDs | *(empty)* | For rollback mode |
 
-### Running the Pipeline Manually
+### Running the Pipeline
 
-**Normal patching (all waves):**
-1. Pipelines → `azure-pipelines-windows-patching` → **Run pipeline**
-2. Leave defaults → **Run**
-3. Approve at Stage 2 (Snapshot) and Stage 4 (Production)
+**Audit only (no changes, just report):**
+1. Run pipeline → Set Mode = `audit` → Run
 
-**Security-only patching on production:**
-1. Run pipeline
-2. Set: Action = `patch`, Wave = `wave2`, Categories = `CriticalUpdates,SecurityUpdates`
-3. Approve when prompted
-
-**Patch a single VM:**
-1. Run pipeline
-2. Set: Limit hosts = `WIN-DB-01`
+**Full patching:**
+1. Run pipeline → Leave defaults → Run → Approve at Stage 2
 
 **Emergency rollback:**
-1. Run pipeline
-2. Set: Action = `rollback`, Limit hosts = `WIN-DB-01` (or leave empty for all)
-3. Approve when prompted
+1. Run pipeline → Set Mode = `rollback`, KBs = `KB5001234,KB5005678` → Approve
 
 ## Usage Examples (CLI)
 
 For ad-hoc runs outside the pipeline:
 
-### Patch All Windows VMs
+### Audit Only (No Changes)
+
+```bash
+ansible-playbook patch_windows.yml -i inventory/ -e "patching_mode=audit"
+```
+
+### Patch All Unmanaged Windows VMs
 
 ```bash
 ansible-playbook patch_windows.yml -i inventory/
@@ -453,23 +469,10 @@ ansible-playbook patch_windows.yml -i inventory/ \
   -e "win_patching_categories=['CriticalUpdates','SecurityUpdates']"
 ```
 
-### Dry Run (Check What Would Be Installed)
-
-```bash
-ansible-playbook patch_windows.yml -i inventory/ --check
-```
-
 ### Patch Specific Hosts Only
 
 ```bash
-# Single host
-ansible-playbook patch_windows.yml -i inventory/ --limit "WIN-WEB-01"
-
-# Multiple hosts
-ansible-playbook patch_windows.yml -i inventory/ --limit "WIN-WEB-01,WIN-DB-01"
-
-# By datacenter group
-ansible-playbook patch_windows.yml -i inventory/ --limit "windows:&dc_DC01"
+ansible-playbook patch_windows.yml -i inventory/ --limit "WIN-WEB-01,WIN-APP-02"
 ```
 
 ### Skip Reboot (Install Only)
@@ -479,21 +482,12 @@ ansible-playbook patch_windows.yml -i inventory/ \
   -e "win_patching_reboot_if_required=false"
 ```
 
-### Exclude Specific Updates
+### Rollback (Snapshot + KB Uninstall)
 
 ```bash
 ansible-playbook patch_windows.yml -i inventory/ \
-  -e "win_patching_reject_list=['KB5001234','KB5005678']"
-```
-
-### Run via site.yml (Together with Linux Patching)
-
-```bash
-# Run all plays including Windows patching
-ansible-playbook site.yml -i inventory/
-
-# Run only Windows patching via tag
-ansible-playbook site.yml -i inventory/ --tags winpatch
+  -e "patching_mode=rollback" \
+  -e "rollback_kb_list=['KB5001234','KB5005678']"
 ```
 
 ### Verbose Output (Debugging)
@@ -513,21 +507,28 @@ Windows patching is integrated into the master `site.yml` as **Play 6**:
 
 The Linux patching role (`patching`) also contains a safety check that skips execution if it accidentally runs on a Windows host.
 
-## Wave Assignment
+## VM Classification
 
-VMs are assigned to waves based on their **vSphere `environment` tag**:
+VMs are classified automatically based on **SCCM client status**, not manual wave assignment:
 
-| Wave | vSphere Tag | Concurrency | Failure Behavior | Approval |
-|------|-------------|-------------|------------------|----------|
-| Wave 1 | `dev`, `test`, `staging` | 2 VMs at a time | Continue on failure | None |
-| Wave 2 | `prod` | 1 VM at a time | **Stop immediately** | Required |
-| Wave 3 | *(no environment tag)* | 2 VMs at a time | Continue on failure | None |
+| Group | How Detected | What Happens |
+|-------|-------------|--------------|
+| `sccm_managed` | `CcmExec` service running + healthy | **Skipped** — SCCM patches these |
+| `sccm_unmanaged` | No `CcmExec` service found | **Patched** by Ansible |
+| `sccm_broken` | `CcmExec` exists but unhealthy | **Repair** attempted (`ccmsetup /remediate:client`) |
+| `critical_vms` | vSphere tag `role` in: `database`, `domain_controller`, `exchange`, `sql` | **Snapshotted** before patching |
 
-To assign a VM to a wave, tag it in vCenter:
-1. Open vCenter → Right-click the VM → **Tags & Custom Attributes** → **Assign Tag**
-2. Category: `environment`, Tag: `prod` (or `dev`, `test`, `staging`)
+### Customizing Critical VM Tags
 
-VMs without an `environment` tag will be patched in Wave 3.
+Edit `roles/sccm_compliance/defaults/main.yml`:
+```yaml
+critical_vm_tags:
+  - database
+  - domain_controller
+  - exchange
+  - sql
+  - custom_critical_app          # Add your own
+```
 
 ## Troubleshooting
 

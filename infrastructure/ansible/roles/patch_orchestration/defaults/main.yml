@@ -1,0 +1,25 @@
+---
+# ╔══════════════════════════════════════════════════════════════════════════════╗
+# ║  patch_orchestration — Pre/post-patch orchestration wrapper                 ║
+# ║  Handles tasks AROUND patching that SCCM cannot do:                         ║
+# ║    - Application health checks                                              ║
+# ║    - Service drain / graceful shutdown                                      ║
+# ║    - Post-patch service validation                                          ║
+# ╚══════════════════════════════════════════════════════════════════════════════╝
+
+# ─── Health Check ─────────────────────────────────────────────────────────────
+# URL to check if the VM's application is healthy (optional).
+# Set per-host or per-group. Leave empty to skip.
+orchestration_health_check_url: ""
+orchestration_health_check_timeout: 30               # seconds
+
+# ─── Service Management ──────────────────────────────────────────────────────
+# Services to stop before patching and start after (graceful drain).
+# Set per-host/group. Examples: IIS (W3SVC), SQL Server (MSSQLSERVER)
+orchestration_services_to_drain: []
+#  - W3SVC                                           # IIS
+#  - MSSQLSERVER                                     # SQL Server
+
+# ─── Post-patch Validation ────────────────────────────────────────────────────
+orchestration_post_patch_wait: 60                    # seconds to wait after reboot before validating
+orchestration_max_boot_time: 600                     # fail if VM doesn't come back in 10 min

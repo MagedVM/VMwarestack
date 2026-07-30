@@ -1,68 +1,50 @@
 # ╔══════════════════════════════════════════════════════════════════════════════╗
-# ║  AZURE DEVOPS PIPELINE — Windows OS Patching                               ║
-# ║  Scheduled pipeline that discovers Windows VMs from vCenter,               ║
-# ║  takes VMware snapshots, and applies OS updates in rolling waves.          ║
+# ║  AZURE DEVOPS PIPELINE — Windows Patching (SCCM Gap + Orchestration)       ║
 # ║                                                                             ║
-# ║  Stages: Discover → Snapshot → Wave 1 (Dev) → Wave 2 (Prod) → Validate   ║
+# ║  PURPOSE: Complement SCCM for 1000+ VMs                                   ║
+# ║    1. Discover all Windows VMs from vCenter                                ║
+# ║    2. Audit SCCM coverage (managed vs unmanaged vs broken)                 ║
+# ║    3. Patch ONLY unmanaged VMs (SCCM handles the rest)                     ║
+# ║    4. Orchestrate pre/post tasks SCCM can't do                             ║
+# ║    5. Generate compliance report                                            ║
 # ║                                                                             ║
-# ║  Schedule: Every Sunday at 02:00 AM (maintenance window)                   ║
-# ║  Rollback: Revert VMware snapshots via manual pipeline run                 ║
+# ║  Stages: Audit → Patch (approval) → Validate → Report                     ║
+# ║  Schedule: Every Sunday at 02:00 AM                                        ║
+# ║  Rollback: Snapshot revert (critical) + wusa /uninstall (others)           ║
+# ║  Scale: 1000+ VMs, forks=50, serial=10%                                   ║
 # ╚══════════════════════════════════════════════════════════════════════════════╝
 
 # ─── TRIGGER ──────────────────────────────────────────────────────────────────
-# No auto-trigger on code push — patching runs on schedule or manual trigger.
 trigger: none
-
-# No PR trigger — patching is not triggered by Pull Requests.
 pr: none
 
 # ─── SCHEDULE ─────────────────────────────────────────────────────────────────
-# Cron schedule for automated patching.
-# Change the cron expression to match your maintenance window.
 schedules:
-  # ┌───────────── minute (0-59)
-  # │ ┌─────────── hour (0-23)
-  # │ │ ┌───────── day of month (1-31)
-  # │ │ │ ┌─────── month (1-12)
-  # │ │ │ │ ┌───── day of week (0=Sun, 6=Sat)
-  # │ │ │ │ │
-  - cron: "0 2 * * 0"                             # CHANGE: your maintenance window
+  - cron: "0 2 * * 0"                             # Sunday 02:00 AM
     displayName: "Weekly Windows Patching — Sunday 02:00 AM"
     branches:
       include:
         - main
-    always: true                                   # Run even if no code changes
+    always: true
 
 # ─── PARAMETERS ───────────────────────────────────────────────────────────────
-# Manual run parameters — override defaults when running pipeline manually.
 parameters:
-  - name: patchingAction
-    displayName: "Patching Action"
+  - name: patchingMode
+    displayName: "Mode"
     type: string
     default: patch
     values:
-      - patch                                      # Normal: snapshot → patch → validate
-      - rollback                                   # Emergency: revert all VMs to snapshot
-      - cleanup                                    # Post-verification: remove old snapshots
-      - dryrun                                     # Search only: show available updates
-
-  - name: targetWave
-    displayName: "Target Wave (or 'all')"
-    type: string
-    default: all
-    values:
-      - all                                        # All waves sequentially
-      - wave1                                      # Dev/Test only
-      - wave2                                      # Production only
-      - wave3                                      # Untagged VMs only
+      - audit                                      # Discover + classify only (no changes)
+      - patch                                      # Full: audit → snapshot critical → patch unmanaged → validate
+      - rollback                                   # Revert snapshots + uninstall KBs
 
   - name: patchCategories
     displayName: "Patch Categories"
     type: string
     default: "CriticalUpdates,SecurityUpdates,UpdateRollups,Updates"
     values:
-      - "CriticalUpdates,SecurityUpdates,UpdateRollups,Updates"    # Full patching
-      - "CriticalUpdates,SecurityUpdates"                           # Security only
+      - "CriticalUpdates,SecurityUpdates,UpdateRollups,Updates"
+      - "CriticalUpdates,SecurityUpdates"
 
   - name: rebootAfterPatch
     displayName: "Allow reboot after patching?"
@@ -74,16 +56,20 @@ parameters:
     type: string
     default: ""
 
+  - name: rollbackKBs
+    displayName: "KBs to uninstall on rollback (comma-separated, e.g. KB5001234,KB5005678)"
+    type: string
+    default: ""
+
 # ─── VARIABLES ────────────────────────────────────────────────────────────────
 variables:
-  - group: kv-secrets                              # CHANGE: your Key Vault variable group
+  - group: kv-secrets
   - name: ANSIBLE_WORKING_DIR
     value: ansible
   - name: ANSIBLE_FORCE_COLOR
     value: "true"
 
 # ─── AGENT POOL ───────────────────────────────────────────────────────────────
-# Must be a self-hosted agent that can reach vCenter + Windows VMs.
 pool:
   name: self-hosted-infra                          # CHANGE: your self-hosted pool name
 
@@ -93,121 +79,23 @@ pool:
 stages:
 
   # ┌──────────────────────────────────────────────────────────────────────────┐
-  # │  STAGE 1: DISCOVER — Query vCenter, list all Windows VMs                 │
-  # │  No changes made. Shows what will be patched before proceeding.          │
+  # │  STAGE 1: AUDIT — Discover VMs + classify SCCM coverage                 │
+  # │  No changes. Shows total VMs, managed/unmanaged/broken counts.          │
+  # │  Always runs regardless of mode.                                        │
   # └──────────────────────────────────────────────────────────────────────────┘
-  - stage: Discover
-    displayName: "1 — Discover Windows VMs"
+  - stage: Audit
+    displayName: "1 — SCCM Compliance Audit"
     jobs:
-      - job: DiscoverVMs
-        displayName: "Query vCenter for Windows VMs"
+      - job: AuditSCCM
+        displayName: "Discover VMs + classify SCCM status"
         steps:
           - checkout: self
 
           - script: |
-              echo "=== Installing Ansible Collections ==="
+              pip install pywinrm pyVmomi --quiet
               ansible-galaxy collection install -r requirements.yml --force
             workingDirectory: $(ANSIBLE_WORKING_DIR)
-            displayName: "Install Ansible collections"
-
-          - script: |
-              echo "=== Discovered Windows VMs ==="
-              echo ""
-              ansible-inventory -i inventory/vmware.yml --list 2>/dev/null | \
-                python3 -c "
-              import json, sys
-              data = json.load(sys.stdin)
-              windows = data.get('windows', {}).get('hosts', [])
-              print(f'Total Windows VMs found: {len(windows)}')
-              print('─' * 50)
-              for vm in sorted(windows):
-                  ip = data.get('_meta', {}).get('hostvars', {}).get(vm, {}).get('ansible_host', 'N/A')
-                  print(f'  • {vm:<30} IP: {ip}')
-              print('─' * 50)
-
-              # Show by environment tag
-              for group_name, group_data in sorted(data.items()):
-                  if group_name.startswith('tag_env_') and isinstance(group_data, dict):
-                      hosts = group_data.get('hosts', [])
-                      win_hosts = [h for h in hosts if h in windows]
-                      if win_hosts:
-                          env_name = group_name.replace('tag_env_', '').upper()
-                          print(f'\n  {env_name} environment: {len(win_hosts)} Windows VMs')
-                          for h in win_hosts:
-                              print(f'    - {h}')
-              "
-              echo ""
-              echo "=== Pipeline Parameters ==="
-              echo "  Action:     ${{ parameters.patchingAction }}"
-              echo "  Wave:       ${{ parameters.targetWave }}"
-              echo "  Categories: ${{ parameters.patchCategories }}"
-              echo "  Reboot:     ${{ parameters.rebootAfterPatch }}"
-              echo "  Limit:      ${{ parameters.limitHosts }}"
-            workingDirectory: $(ANSIBLE_WORKING_DIR)
-            displayName: "List Windows VMs from vCenter"
-            env:
-              VCENTER_HOST: $(vcenter-host)
-              VCENTER_USER: $(vcenter-user)
-              VCENTER_PASS: $(vcenter-password)
-
-  # ┌──────────────────────────────────────────────────────────────────────────┐
-  # │  STAGE 2: SNAPSHOT — Take VMware snapshots before patching               │
-  # │  ⚠ Requires approval in ADO Environment settings for production.        │
-  # │  Snapshots are the rollback mechanism — if patching breaks a VM,        │
-  # │  revert to this snapshot to restore the pre-patch state.                │
-  # └──────────────────────────────────────────────────────────────────────────┘
-  - stage: Snapshot
-    displayName: "2 — Take VMware snapshots"
-    dependsOn: Discover
-    condition: and(succeeded(), ne('${{ parameters.patchingAction }}', 'cleanup'))
-    jobs:
-      - deployment: TakeSnapshots
-        displayName: "Create pre-patch snapshots"
-        environment: windows-patching               # CHANGE: ADO environment with approval gate
-        strategy:
-          runOnce:
-            deploy:
-              steps:
-                - checkout: self
-
-                - script: |
-                    LIMIT_ARG=""
-                    if [ -n "${{ parameters.limitHosts }}" ]; then
-                      LIMIT_ARG="--limit ${{ parameters.limitHosts }}"
-                    fi
-
-                    ansible-playbook patch_windows.yml \
-                      -i inventory/ \
-                      --tags snapshot,pre-patch \
-                      -e "snapshot_action=create" \
-                      $LIMIT_ARG
-                  workingDirectory: $(ANSIBLE_WORKING_DIR)
-                  displayName: "Create VMware snapshots"
-                  env:
-                    VCENTER_HOST: $(vcenter-host)
-                    VCENTER_USER: $(vcenter-user)
-                    VCENTER_PASS: $(vcenter-password)
-                    WIN_ADMIN_USER: $(win-admin-user)
-                    WIN_ADMIN_PASS: $(win-admin-pass)
-
-  # ┌──────────────────────────────────────────────────────────────────────────┐
-  # │  STAGE 3: PATCH WAVE 1 — Dev/Test Windows VMs                            │
-  # │  Low-risk VMs patched first. If this fails, production is untouched.    │
-  # └──────────────────────────────────────────────────────────────────────────┘
-  - stage: PatchWave1
-    displayName: "3 — Wave 1: Dev/Test VMs"
-    dependsOn: Snapshot
-    condition: |
-      and(
-        succeeded(),
-        eq('${{ parameters.patchingAction }}', 'patch'),
-        or(eq('${{ parameters.targetWave }}', 'all'), eq('${{ parameters.targetWave }}', 'wave1'))
-      )
-    jobs:
-      - job: PatchDevTest
-        displayName: "Patch dev/test Windows VMs"
-        steps:
-          - checkout: self
+            displayName: "Install dependencies"
 
           - script: |
               LIMIT_ARG=""
@@ -215,18 +103,13 @@ stages:
                 LIMIT_ARG="--limit ${{ parameters.limitHosts }}"
               fi
 
-              CATEGORIES='${{ parameters.patchCategories }}'
-              # Convert comma-separated to Ansible list format
-              CATEGORY_LIST=$(echo "$CATEGORIES" | sed "s/,/','/g" | sed "s/^/['/;s/$/']/" )
-
               ansible-playbook patch_windows.yml \
                 -i inventory/ \
-                --tags wave1 \
-                -e "win_patching_reboot_if_required=${{ parameters.rebootAfterPatch }}" \
-                -e "win_patching_categories=$CATEGORY_LIST" \
+                --tags audit \
+                -e "patching_mode=audit" \
                 $LIMIT_ARG
             workingDirectory: $(ANSIBLE_WORKING_DIR)
-            displayName: "Run Wave 1 patching"
+            displayName: "Run SCCM compliance audit"
             env:
               VCENTER_HOST: $(vcenter-host)
               VCENTER_USER: $(vcenter-user)
@@ -234,30 +117,34 @@ stages:
               WIN_ADMIN_USER: $(win-admin-user)
               WIN_ADMIN_PASS: $(win-admin-pass)
 
+          - script: |
+              echo "=== SCCM Compliance Report ==="
+              cat /tmp/sccm_compliance_report.json 2>/dev/null | python3 -m json.tool || echo "Report not yet generated (first run)"
+            displayName: "Display audit results"
+
   # ┌──────────────────────────────────────────────────────────────────────────┐
-  # │  STAGE 4: PATCH WAVE 2 — Production Windows VMs                         │
-  # │  ⚠ Requires SEPARATE approval gate — production is high risk.           │
-  # │  VMs are patched ONE AT A TIME (serial: 1) to minimize blast radius.    │
-  # │  Stops immediately if any VM fails (max_fail_percentage: 0).            │
+  # │  STAGE 2: PATCH — Snapshot critical + patch unmanaged VMs                │
+  # │  ⚠ Requires approval. Only patches VMs NOT managed by SCCM.            │
+  # │  SCCM-managed VMs are left untouched.                                   │
   # └──────────────────────────────────────────────────────────────────────────┘
-  - stage: PatchWave2
-    displayName: "4 — Wave 2: Production VMs"
-    dependsOn: PatchWave1
-    condition: |
-      and(
-        succeeded(),
-        eq('${{ parameters.patchingAction }}', 'patch'),
-        or(eq('${{ parameters.targetWave }}', 'all'), eq('${{ parameters.targetWave }}', 'wave2'))
-      )
+  - stage: Patch
+    displayName: "2 — Patch SCCM-Unmanaged VMs"
+    dependsOn: Audit
+    condition: and(succeeded(), eq('${{ parameters.patchingMode }}', 'patch'))
     jobs:
-      - deployment: PatchProd
-        displayName: "Patch production Windows VMs"
-        environment: windows-patching-prod           # CHANGE: separate prod approval gate
+      - deployment: PatchUnmanaged
+        displayName: "Orchestrate + patch unmanaged VMs"
+        environment: windows-patching                # CHANGE: ADO environment with approval
         strategy:
           runOnce:
             deploy:
               steps:
                 - checkout: self
+
+                - script: |
+                    ansible-galaxy collection install -r requirements.yml --force
+                  workingDirectory: $(ANSIBLE_WORKING_DIR)
+                  displayName: "Install collections"
 
                 - script: |
                     LIMIT_ARG=""
@@ -270,12 +157,12 @@ stages:
 
                     ansible-playbook patch_windows.yml \
                       -i inventory/ \
-                      --tags wave2 \
+                      -e "patching_mode=patch" \
                       -e "win_patching_reboot_if_required=${{ parameters.rebootAfterPatch }}" \
                       -e "win_patching_categories=$CATEGORY_LIST" \
                       $LIMIT_ARG
                   workingDirectory: $(ANSIBLE_WORKING_DIR)
-                  displayName: "Run Wave 2 patching (Production)"
+                  displayName: "Run patching (unmanaged VMs only)"
                   env:
                     VCENTER_HOST: $(vcenter-host)
                     VCENTER_USER: $(vcenter-user)
@@ -284,100 +171,42 @@ stages:
                     WIN_ADMIN_PASS: $(win-admin-pass)
 
   # ┌──────────────────────────────────────────────────────────────────────────┐
-  # │  STAGE 5: PATCH WAVE 3 — Untagged / remaining Windows VMs               │
+  # │  STAGE 3: REPORT — Publish compliance report as pipeline artifact        │
   # └──────────────────────────────────────────────────────────────────────────┘
-  - stage: PatchWave3
-    displayName: "5 — Wave 3: Remaining VMs"
-    dependsOn: PatchWave2
-    condition: |
-      and(
-        succeeded(),
-        eq('${{ parameters.patchingAction }}', 'patch'),
-        or(eq('${{ parameters.targetWave }}', 'all'), eq('${{ parameters.targetWave }}', 'wave3'))
-      )
+  - stage: Report
+    displayName: "3 — Publish Compliance Report"
+    dependsOn: Patch
+    condition: not(failed())
     jobs:
-      - job: PatchRemaining
-        displayName: "Patch untagged Windows VMs"
+      - job: PublishReport
+        displayName: "Publish SCCM gap report"
         steps:
-          - checkout: self
-
           - script: |
-              LIMIT_ARG=""
-              if [ -n "${{ parameters.limitHosts }}" ]; then
-                LIMIT_ARG="--limit ${{ parameters.limitHosts }}"
-              fi
+              echo "=== Final Compliance Report ==="
+              cat /tmp/sccm_compliance_report.json 2>/dev/null | python3 -m json.tool || echo "No report file found"
+            displayName: "Display final report"
 
-              CATEGORIES='${{ parameters.patchCategories }}'
-              CATEGORY_LIST=$(echo "$CATEGORIES" | sed "s/,/','/g" | sed "s/^/['/;s/$/']/" )
-
-              ansible-playbook patch_windows.yml \
-                -i inventory/ \
-                --tags wave3 \
-                -e "win_patching_reboot_if_required=${{ parameters.rebootAfterPatch }}" \
-                -e "win_patching_categories=$CATEGORY_LIST" \
-                $LIMIT_ARG
-            workingDirectory: $(ANSIBLE_WORKING_DIR)
-            displayName: "Run Wave 3 patching"
-            env:
-              VCENTER_HOST: $(vcenter-host)
-              VCENTER_USER: $(vcenter-user)
-              VCENTER_PASS: $(vcenter-password)
-              WIN_ADMIN_USER: $(win-admin-user)
-              WIN_ADMIN_PASS: $(win-admin-pass)
+          - task: PublishBuildArtifacts@1
+            inputs:
+              pathToPublish: /tmp/sccm_compliance_report.json
+              artifactName: sccm-compliance-report
+            displayName: "Publish report artifact"
+            condition: succeededOrFailed()
 
   # ┌──────────────────────────────────────────────────────────────────────────┐
-  # │  STAGE 6: VALIDATE — Post-patch health checks                            │
-  # │  Verify all VMs are reachable and healthy after patching.               │
-  # └──────────────────────────────────────────────────────────────────────────┘
-  - stage: Validate
-    displayName: "6 — Post-patch validation"
-    dependsOn:
-      - PatchWave1
-      - PatchWave2
-      - PatchWave3
-    condition: |
-      and(
-        not(failed()),
-        ne('${{ parameters.patchingAction }}', 'cleanup')
-      )
-    jobs:
-      - job: ValidateVMs
-        displayName: "Health check all Windows VMs"
-        steps:
-          - checkout: self
-
-          - script: |
-              LIMIT_ARG=""
-              if [ -n "${{ parameters.limitHosts }}" ]; then
-                LIMIT_ARG="--limit ${{ parameters.limitHosts }}"
-              fi
-
-              ansible-playbook patch_windows.yml \
-                -i inventory/ \
-                --tags validate,post-patch \
-                $LIMIT_ARG
-            workingDirectory: $(ANSIBLE_WORKING_DIR)
-            displayName: "Run post-patch validation"
-            env:
-              VCENTER_HOST: $(vcenter-host)
-              VCENTER_USER: $(vcenter-user)
-              VCENTER_PASS: $(vcenter-password)
-              WIN_ADMIN_USER: $(win-admin-user)
-              WIN_ADMIN_PASS: $(win-admin-pass)
-
-  # ┌──────────────────────────────────────────────────────────────────────────┐
-  # │  STAGE 7: ROLLBACK — Emergency revert to pre-patch snapshots             │
-  # │  Only runs when patchingAction == 'rollback' (manual trigger).          │
-  # │  Reverts ALL targeted VMs to their pre-patch VMware snapshot.           │
+  # │  STAGE 4: ROLLBACK — Emergency revert                                    │
+  # │  Critical VMs: revert VMware snapshot                                    │
+  # │  Non-critical VMs: wusa /uninstall for specified KBs                     │
+  # │  Only runs when mode == 'rollback'                                       │
   # └──────────────────────────────────────────────────────────────────────────┘
   - stage: Rollback
-    displayName: "⚠ ROLLBACK — Revert snapshots"
-    dependsOn: []                                  # No dependencies — can run standalone
-    condition: eq('${{ parameters.patchingAction }}', 'rollback')
+    displayName: "⚠ ROLLBACK"
+    dependsOn: []
+    condition: eq('${{ parameters.patchingMode }}', 'rollback')
     jobs:
-      - deployment: RevertSnapshots
-        displayName: "Revert to pre-patch snapshots"
-        environment: windows-patching-prod           # Requires approval for safety
+      - deployment: RollbackVMs
+        displayName: "Revert snapshots + uninstall KBs"
+        environment: windows-patching                # Requires approval
         strategy:
           runOnce:
             deploy:
@@ -385,51 +214,33 @@ stages:
                 - checkout: self
 
                 - script: |
+                    ansible-galaxy collection install -r requirements.yml --force
+                  workingDirectory: $(ANSIBLE_WORKING_DIR)
+                  displayName: "Install collections"
+
+                - script: |
                     LIMIT_ARG=""
                     if [ -n "${{ parameters.limitHosts }}" ]; then
                       LIMIT_ARG="--limit ${{ parameters.limitHosts }}"
                     fi
 
-                    echo "⚠ ROLLING BACK — Reverting VMs to pre-patch snapshots"
+                    KB_LIST=""
+                    if [ -n "${{ parameters.rollbackKBs }}" ]; then
+                      KB_LIST=$(echo "${{ parameters.rollbackKBs }}" | sed "s/,/','/g" | sed "s/^/['/;s/$/']/" )
+                    fi
+
+                    echo "⚠ ROLLING BACK — Reverting snapshots + uninstalling KBs"
                     ansible-playbook patch_windows.yml \
                       -i inventory/ \
-                      --tags snapshot \
-                      -e "snapshot_action=revert" \
+                      --tags rollback \
+                      -e "patching_mode=rollback" \
+                      -e "rollback_kb_list=${KB_LIST:-[]}" \
                       $LIMIT_ARG
                   workingDirectory: $(ANSIBLE_WORKING_DIR)
-                  displayName: "Revert VMware snapshots"
+                  displayName: "Execute rollback"
                   env:
                     VCENTER_HOST: $(vcenter-host)
                     VCENTER_USER: $(vcenter-user)
                     VCENTER_PASS: $(vcenter-password)
                     WIN_ADMIN_USER: $(win-admin-user)
                     WIN_ADMIN_PASS: $(win-admin-pass)
-
-  # ┌──────────────────────────────────────────────────────────────────────────┐
-  # │  STAGE 8: CLEANUP — Remove old snapshots after verification              │
-  # │  Run manually after confirming VMs are stable post-patching.            │
-  # │  Keeps snapshots for the configured retention period (default 7 days).  │
-  # └──────────────────────────────────────────────────────────────────────────┘
-  - stage: Cleanup
-    displayName: "Cleanup — Remove old snapshots"
-    dependsOn: []                                  # No dependencies — can run standalone
-    condition: eq('${{ parameters.patchingAction }}', 'cleanup')
-    jobs:
-      - job: CleanupSnapshots
-        displayName: "Remove old pre-patch snapshots"
-        steps:
-          - checkout: self
-
-          - script: |
-              ansible-playbook patch_windows.yml \
-                -i inventory/ \
-                --tags snapshot \
-                -e "snapshot_action=cleanup"
-            workingDirectory: $(ANSIBLE_WORKING_DIR)
-            displayName: "Cleanup old snapshots"
-            env:
-              VCENTER_HOST: $(vcenter-host)
-              VCENTER_USER: $(vcenter-user)
-              VCENTER_PASS: $(vcenter-password)
-              WIN_ADMIN_USER: $(win-admin-user)
-              WIN_ADMIN_PASS: $(win-admin-pass)

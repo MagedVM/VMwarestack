@@ -1,193 +1,276 @@
 # ╔══════════════════════════════════════════════════════════════════════════════╗
-# ║  patch_windows.yml — Windows OS patching playbook                           ║
-# ║  Discovers all Windows VMs from vCenter and applies OS updates via WinRM.   ║
+# ║  patch_windows.yml — Windows Patching Orchestration                         ║
 # ║                                                                             ║
-# ║  WORKFLOW:                                                                  ║
-# ║    1. Discover all Windows VMs from vCenter (dynamic inventory)             ║
-# ║    2. Take VMware snapshot on each VM (pre-patch rollback point)            ║
-# ║    3. Install Windows updates in rolling waves (not all at once)            ║
-# ║    4. Reboot if required                                                    ║
-# ║    5. Validate VM is healthy post-patch                                     ║
-# ║    6. Remove snapshot after successful patching (or keep for N days)        ║
+# ║  PURPOSE: Complement SCCM — not replace it.                                ║
+# ║    1. Discover ALL Windows VMs from vCenter                                 ║
+# ║    2. Identify which VMs SCCM manages vs. orphaned VMs                     ║
+# ║    3. Patch ONLY unmanaged VMs (SCCM handles the rest)                     ║
+# ║    4. Orchestrate pre/post tasks SCCM can't do (drain, snapshot, validate) ║
 # ║                                                                             ║
-# ║  EXPECTED OUTAGE PER VM:                                                    ║
-# ║    • Snapshot creation:       ~1-2 min  (no downtime)                       ║
-# ║    • Update download+install: ~10-30 min (VM stays online)                  ║
-# ║    • Reboot (if required):    ~3-10 min (DOWNTIME)                          ║
-# ║    • Second pass (if needed): ~5-15 min (VM stays online)                   ║
-# ║    ──────────────────────────────────────────────────────────────            ║
-# ║    Total per VM:              ~20-60 min                                    ║
-# ║    Actual downtime per VM:    ~3-10 min (reboot only)                       ║
+# ║  SCALE: Designed for 1000+ VMs                                             ║
+# ║    - High concurrency (forks: 50, serial: 10%)                             ║
+# ║    - Snapshots only on critical VMs (not all 1000)                         ║
+# ║    - Rollback via SCCM uninstall (wusa) for managed VMs                    ║
+# ║    - VMware snapshot only for critical unmanaged VMs                        ║
 # ║                                                                             ║
-# ║  ROLLBACK:                                                                  ║
-# ║    ansible-playbook patch_windows.yml -i inventory/ \                       ║
-# ║      -e "snapshot_action=revert"                                            ║
-# ║                                                                             ║
-# ║  Usage:                                                                     ║
-# ║    # Patch all Windows VMs (rolling waves):                                 ║
-# ║    ansible-playbook patch_windows.yml -i inventory/                         ║
-# ║                                                                             ║
-# ║    # Patch wave 1 only (tag_env_prod + tag_role_webserver):                 ║
-# ║    ansible-playbook patch_windows.yml -i inventory/ \                       ║
-# ║      --limit "windows:&tag_env_prod:&tag_role_webserver"                    ║
-# ║                                                                             ║
-# ║    # Security-only patching:                                                ║
-# ║    ansible-playbook patch_windows.yml -i inventory/ \                       ║
-# ║      -e "win_patching_categories=['CriticalUpdates','SecurityUpdates']"     ║
-# ║                                                                             ║
-# ║    # Skip reboot (install only):                                            ║
-# ║    ansible-playbook patch_windows.yml -i inventory/ \                       ║
-# ║      -e "win_patching_reboot_if_required=false"                             ║
-# ║                                                                             ║
-# ║    # Remove snapshots after verification (cleanup):                         ║
-# ║    ansible-playbook patch_windows.yml -i inventory/ \                       ║
-# ║      -e "snapshot_action=remove"                                            ║
+# ║  MODES (set via -e "patching_mode=<mode>"):                                ║
+# ║    audit     — Discover + classify only (no patching, no changes)          ║
+# ║    patch     — Full orchestration: drain → snapshot critical → patch →     ║
+# ║                validate (default)                                           ║
+# ║    rollback  — Revert snapshots on critical VMs / uninstall KBs            ║
 # ║                                                                             ║
 # ║  Required env vars:                                                         ║
-# ║    VCENTER_HOST, VCENTER_USER, VCENTER_PASS  (vCenter discovery+snapshots) ║
-# ║    WIN_ADMIN_USER, WIN_ADMIN_PASS            (Windows WinRM credentials)    ║
+# ║    VCENTER_HOST, VCENTER_USER, VCENTER_PASS                                ║
+# ║    WIN_ADMIN_USER, WIN_ADMIN_PASS                                          ║
 # ╚══════════════════════════════════════════════════════════════════════════════╝
 ---
 
 # ┌──────────────────────────────────────────────────────────────────────────────┐
-# │  PLAY 1: Pre-patch — Take VMware snapshots for rollback                      │
-# │  Snapshots are taken from the Ansible control node via the vCenter API.      │
-# │  This does NOT cause any downtime on the VMs.                                │
+# │  PLAY 1: Discover + Classify ALL Windows VMs                                 │
+# │  - Checks SCCM client status on every Windows VM                            │
+# │  - Creates dynamic groups: sccm_managed / sccm_unmanaged / sccm_broken     │
+# │  - Identifies critical VMs that need snapshots                              │
+# │  - Generates compliance report                                              │
+# │  Runs on ALL 1000+ VMs in parallel (no serial limit).                       │
 # └──────────────────────────────────────────────────────────────────────────────┘
-- name: "Pre-patch: Create VMware snapshots"
+- name: "Phase 1: Discover and classify Windows VMs (SCCM audit)"
   hosts: windows
   gather_facts: false
-  serial: 0                                       # All VMs in parallel — snapshots are safe
+  # No serial — run on all hosts in parallel for speed (uses forks from ansible.cfg)
 
   tasks:
-    - name: Gather date/time for snapshot naming
+    - name: Gather minimal Windows facts
+      ansible.windows.setup:
+        gather_subset:
+          - min
+      tags: [always]
+
+    - name: Run SCCM compliance classification
+      ansible.builtin.include_role:
+        name: sccm_compliance
+      tags: [audit, compliance]
+
+    - name: Generate compliance summary
+      ansible.builtin.debug:
+        msg: |
+          ╔══════════════════════════════════════════════════════════════╗
+          ║  SCCM COMPLIANCE SUMMARY                                    ║
+          ╠══════════════════════════════════════════════════════════════╣
+          ║  Total Windows VMs:    {{ groups['windows'] | default([]) | length }}
+          ║  SCCM Managed:         {{ groups['sccm_managed'] | default([]) | length }}
+          ║  SCCM Unmanaged:       {{ groups['sccm_unmanaged'] | default([]) | length }}
+          ║  SCCM Broken Client:   {{ groups['sccm_broken'] | default([]) | length }}
+          ║  Critical VMs:         {{ groups['critical_vms'] | default([]) | length }}
+          ╚══════════════════════════════════════════════════════════════╝
+      run_once: true
+      tags: [audit, compliance]
+
+  tags: [audit, phase1]
+
+# ┌──────────────────────────────────────────────────────────────────────────────┐
+# │  PLAY 2: Snapshot ONLY critical unmanaged VMs                                │
+# │  NOT all 1000 VMs — only databases, DCs, Exchange etc. that SCCM misses.   │
+# │  This keeps datastore impact minimal.                                       │
+# └──────────────────────────────────────────────────────────────────────────────┘
+- name: "Phase 2: Snapshot critical unmanaged VMs"
+  hosts: "sccm_unmanaged:&critical_vms"
+  gather_facts: false
+  serial: 0                                       # Parallel — snapshots are safe
+
+  tasks:
+    - name: Gather date for snapshot naming
       ansible.builtin.setup:
         gather_subset: date_time
       delegate_to: localhost
 
-    - name: Create pre-patch snapshot
+    - name: Create pre-patch snapshot (critical VMs only)
       ansible.builtin.include_role:
         name: vmware_snapshot
       vars:
         snapshot_action: create
-      tags: [snapshot, pre-patch]
 
-  tags: [snapshot, pre-patch]
+  when: patching_mode | default('patch') == 'patch'
+  tags: [snapshot, phase2]
 
 # ┌──────────────────────────────────────────────────────────────────────────────┐
-# │  PLAY 2: Wave 1 — Patch non-production / dev Windows VMs first              │
-# │  These are low-risk VMs. If patching breaks something, production is safe.  │
-# │  Wave 1 completes fully before Wave 2 starts.                               │
+# │  PLAY 3: Pre-patch orchestration on unmanaged VMs                            │
+# │  Drain services, baseline health checks — things SCCM can't do.            │
 # └──────────────────────────────────────────────────────────────────────────────┘
-- name: "Wave 1: Patch dev/test Windows VMs"
-  hosts: "windows:&tag_env_dev:windows:&tag_env_test:windows:&tag_env_staging"
+- name: "Phase 3: Pre-patch orchestration (SCCM-unmanaged VMs)"
+  hosts: sccm_unmanaged
   gather_facts: false
-  serial: 2                                       # 2 VMs at a time in dev/test
+  serial: "10%"                                   # 10% at a time for 1000+ scale
+
+  roles:
+    - role: patch_orchestration
+      vars:
+        orchestration_phase: pre
+      tags: [orchestration, pre-patch]
+
+  when: patching_mode | default('patch') == 'patch'
+  tags: [orchestration, phase3]
+
+# ┌──────────────────────────────────────────────────────────────────────────────┐
+# │  PLAY 4: Patch SCCM-unmanaged VMs (the actual patching)                     │
+# │  Only targets VMs that SCCM doesn't manage — these are the gaps.           │
+# │  SCCM-managed VMs are left alone (SCCM handles them).                      │
+# │  Serial 10% = ~100 VMs per batch at 1000 scale.                            │
+# └──────────────────────────────────────────────────────────────────────────────┘
+- name: "Phase 4: Patch SCCM-unmanaged Windows VMs"
+  hosts: sccm_unmanaged
+  gather_facts: false
+  serial: "10%"                                   # ~100 VMs per wave at 1000 scale
+  max_fail_percentage: 5                          # Stop if >5% of VMs fail
 
   pre_tasks:
-    - name: Gather Windows facts
-      ansible.windows.setup:
-      tags: [always]
-
-    - name: "Wave 1 — Patching {{ inventory_hostname }}"
+    - name: "Patching {{ inventory_hostname }} (SCCM-unmanaged)"
       ansible.builtin.debug:
-        msg: >-
-          Wave 1 (Dev/Test) — {{ inventory_hostname }}
-          ({{ ansible_os_name | default('Windows') }} {{ ansible_os_version | default('') }})
+        msg: "→ {{ inventory_hostname }} | SCCM: UNMANAGED | Action: PATCHING"
       tags: [always]
 
   roles:
     - role: win_patching
-      tags: [patch, windows, maintenance]
+      tags: [patch, windows]
 
-  tags: [wave1, dev, test]
+  when: patching_mode | default('patch') == 'patch'
+  tags: [patch, phase4]
 
 # ┌──────────────────────────────────────────────────────────────────────────────┐
-# │  PLAY 3: Wave 2 — Patch production Windows VMs (rolling 1 at a time)        │
-# │  Production VMs are patched one-by-one to minimize blast radius.            │
-# │  Each VM is fully patched + rebooted before moving to the next.             │
+# │  PLAY 5: Post-patch orchestration                                            │
+# │  Restart services, validate health, confirm VMs are operational.            │
 # └──────────────────────────────────────────────────────────────────────────────┘
-- name: "Wave 2: Patch production Windows VMs"
-  hosts: "windows:&tag_env_prod"
+- name: "Phase 5: Post-patch validation (SCCM-unmanaged VMs)"
+  hosts: sccm_unmanaged
   gather_facts: false
-  serial: 1                                       # 1 VM at a time in production
-  max_fail_percentage: 0                          # Stop immediately if ANY prod VM fails
-
-  pre_tasks:
-    - name: Gather Windows facts
-      ansible.windows.setup:
-      tags: [always]
-
-    - name: "Wave 2 — Patching {{ inventory_hostname }}"
-      ansible.builtin.debug:
-        msg: >-
-          Wave 2 (Production) — {{ inventory_hostname }}
-          ({{ ansible_os_name | default('Windows') }} {{ ansible_os_version | default('') }})
-          ⚠ Production VM — serial: 1
-      tags: [always]
+  serial: "10%"
 
   roles:
-    - role: win_patching
-      tags: [patch, windows, maintenance]
+    - role: patch_orchestration
+      vars:
+        orchestration_phase: post
+      tags: [orchestration, post-patch, validate]
 
-  tags: [wave2, prod]
-
-# ┌──────────────────────────────────────────────────────────────────────────────┐
-# │  PLAY 4: Wave 3 — Catch-all for untagged Windows VMs                        │
-# │  VMs that don't have an environment tag are patched last.                   │
-# └──────────────────────────────────────────────────────────────────────────────┘
-- name: "Wave 3: Patch remaining (untagged) Windows VMs"
-  hosts: "windows:!tag_env_dev:!tag_env_test:!tag_env_staging:!tag_env_prod"
-  gather_facts: false
-  serial: 2
-
-  pre_tasks:
-    - name: Gather Windows facts
-      ansible.windows.setup:
-      tags: [always]
-
-    - name: "Wave 3 — Patching {{ inventory_hostname }}"
-      ansible.builtin.debug:
-        msg: >-
-          Wave 3 (Untagged) — {{ inventory_hostname }}
-          ({{ ansible_os_name | default('Windows') }} {{ ansible_os_version | default('') }})
-      tags: [always]
-
-  roles:
-    - role: win_patching
-      tags: [patch, windows, maintenance]
-
-  tags: [wave3, untagged]
+  when: patching_mode | default('patch') == 'patch'
+  tags: [validate, phase5]
 
 # ┌──────────────────────────────────────────────────────────────────────────────┐
-# │  PLAY 5: Post-patch — Validate all VMs are healthy                           │
-# │  Quick health check after all waves complete.                                │
+# │  PLAY 6: Fix SCCM-broken VMs (optional — reinstall SCCM client)            │
+# │  VMs where CcmExec exists but is unhealthy — attempt client repair.        │
 # └──────────────────────────────────────────────────────────────────────────────┘
-- name: "Post-patch: Validate all Windows VMs"
-  hosts: windows
+- name: "Phase 6: Repair broken SCCM clients"
+  hosts: sccm_broken
   gather_facts: false
-  serial: 0                                       # Check all in parallel
+  serial: "20%"
 
   tasks:
-    - name: Verify WinRM connectivity post-patch
-      ansible.windows.win_ping:
-      register: post_patch_ping
-
-    - name: Verify VM uptime (should be recent if rebooted)
+    - name: Attempt SCCM client repair
       ansible.windows.win_shell: |
-        $os = Get-WmiObject Win32_OperatingSystem
-        $uptime = (Get-Date) - $os.ConvertToDateTime($os.LastBootUpTime)
-        [PSCustomObject]@{
-          Hostname = $env:COMPUTERNAME
-          UptimeMinutes = [math]::Round($uptime.TotalMinutes, 1)
-          LastBoot = $os.ConvertToDateTime($os.LastBootUpTime).ToString('yyyy-MM-dd HH:mm:ss')
-        } | ConvertTo-Json
-      register: uptime_check
-      changed_when: false
+        $ccmSetup = "C:\Windows\ccmsetup\ccmsetup.exe"
+        if (Test-Path $ccmSetup) {
+          Start-Process -FilePath $ccmSetup -ArgumentList "/remediate:client" -Wait -NoNewWindow
+          Write-Output "SCCM client repair initiated"
+        } else {
+          Write-Output "ccmsetup.exe not found — manual intervention required"
+          exit 1
+        }
+      register: repair_result
+      failed_when: false
+      tags: [repair]
 
-    - name: Display post-patch status
+    - name: Report repair status
       ansible.builtin.debug:
-        msg: "{{ inventory_hostname }} — HEALTHY — {{ uptime_check.stdout | from_json }}"
+        msg: "{{ inventory_hostname }} — Repair: {{ repair_result.stdout | default('FAILED') | trim }}"
+      tags: [repair]
 
-  tags: [validate, post-patch]
+  when: patching_mode | default('patch') == 'patch'
+  tags: [repair, phase6]
+
+# ┌──────────────────────────────────────────────────────────────────────────────┐
+# │  PLAY 7: Generate final compliance report                                    │
+# │  Writes JSON + CSV report of all VMs and their SCCM/patch status.          │
+# └──────────────────────────────────────────────────────────────────────────────┘
+- name: "Phase 7: Generate compliance report"
+  hosts: localhost
+  gather_facts: true
+
+  tasks:
+    - name: Write compliance report (JSON)
+      ansible.builtin.copy:
+        content: |
+          {
+            "report_date": "{{ ansible_date_time.iso8601 }}",
+            "total_windows_vms": {{ groups['windows'] | default([]) | length }},
+            "sccm_managed": {{ groups['sccm_managed'] | default([]) | length }},
+            "sccm_unmanaged": {{ groups['sccm_unmanaged'] | default([]) | length }},
+            "sccm_broken": {{ groups['sccm_broken'] | default([]) | length }},
+            "critical_vms_snapshotted": {{ groups['critical_vms'] | default([]) | intersect(groups['sccm_unmanaged'] | default([])) | length }},
+            "unmanaged_hosts": {{ groups['sccm_unmanaged'] | default([]) | to_json }},
+            "broken_hosts": {{ groups['sccm_broken'] | default([]) | to_json }}
+          }
+        dest: "{{ sccm_report_path | default('/tmp/sccm_compliance_report.json') }}"
+      tags: [report]
+
+    - name: Display final summary
+      ansible.builtin.debug:
+        msg: |
+          ╔══════════════════════════════════════════════════════════════╗
+          ║  PATCHING COMPLETE — FINAL REPORT                           ║
+          ╠══════════════════════════════════════════════════════════════╣
+          ║  Total Windows VMs discovered:  {{ groups['windows'] | default([]) | length }}
+          ║  SCCM Managed (not patched):    {{ groups['sccm_managed'] | default([]) | length }}
+          ║  SCCM Unmanaged (PATCHED):      {{ groups['sccm_unmanaged'] | default([]) | length }}
+          ║  SCCM Broken (repair attempted):{{ groups['sccm_broken'] | default([]) | length }}
+          ║  Critical VMs (snapshotted):    {{ groups['critical_vms'] | default([]) | intersect(groups['sccm_unmanaged'] | default([])) | length }}
+          ║                                                             ║
+          ║  Report: {{ sccm_report_path | default('/tmp/sccm_compliance_report.json') }}
+          ╚══════════════════════════════════════════════════════════════╝
+      tags: [report]
+
+  tags: [report, phase7]
+
+# ┌──────────────────────────────────────────────────────────────────────────────┐
+# │  PLAY 8: ROLLBACK — Revert critical VM snapshots + uninstall KBs            │
+# │  Only runs when patching_mode == 'rollback'                                 │
+# └──────────────────────────────────────────────────────────────────────────────┘
+- name: "ROLLBACK: Revert critical VM snapshots"
+  hosts: "sccm_unmanaged:&critical_vms"
+  gather_facts: false
+
+  tasks:
+    - name: Revert VMware snapshot on critical VMs
+      ansible.builtin.include_role:
+        name: vmware_snapshot
+      vars:
+        snapshot_action: revert
+
+  when: patching_mode | default('patch') == 'rollback'
+  tags: [rollback]
+
+- name: "ROLLBACK: Uninstall recent KBs on non-critical VMs"
+  hosts: sccm_unmanaged:!critical_vms
+  gather_facts: false
+  serial: "10%"
+
+  tasks:
+    - name: Uninstall specified KBs (wusa)
+      ansible.windows.win_shell: |
+        $kbs = @({{ rollback_kb_list | default([]) | map('regex_replace', '^', "'") | map('regex_replace', '$', "'") | join(',') }})
+        foreach ($kb in $kbs) {
+          $kbNum = $kb -replace 'KB', ''
+          Write-Output "Uninstalling $kb..."
+          wusa /uninstall /kb:$kbNum /quiet /norestart
+        }
+        Write-Output "Done. Reboot may be required."
+      register: uninstall_result
+      when: rollback_kb_list | default([]) | length > 0
+
+    - name: Reboot after KB uninstall
+      ansible.windows.win_reboot:
+        reboot_timeout: "{{ win_patching_reboot_timeout }}"
+      when:
+        - rollback_kb_list | default([]) | length > 0
+        - win_patching_reboot_if_required | default(true)
+
+  when: patching_mode | default('patch') == 'rollback'
+  tags: [rollback]
 
